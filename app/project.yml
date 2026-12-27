@@ -6,12 +6,12 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "10"
+    CURRENT_PROJECT_VERSION: "11"
 targets:
   TinyStream:
     type: application
     supportedDestinations: [macOS, iOS]
-    sources: [Sources, Assets.xcassets, { path: ../LICENSE, buildPhase: resources }]
+    sources: [Sources, Assets.xcassets, { path: ../LICENSE, buildPhase: resources }, { path: ../THIRD-PARTY-NOTICES.txt, buildPhase: resources }]
     info:
       path: Info.plist
       properties:
@@ -19,7 +19,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleURLTypes:
-          - CFBundleURLName: local.tinystream
+          - CFBundleURLName: com.frzzy.tinystream
             CFBundleTypeRole: Viewer
             CFBundleURLSchemes: [acestream, magnet]
         NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
@@ -34,8 +34,8 @@ targets:
         LSApplicationCategoryType: public.app-category.video
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: local.tinystream
-        "PRODUCT_BUNDLE_IDENTIFIER[sdk=iphone*]": com.frzzy.tinystream
+        PRODUCT_BUNDLE_IDENTIFIER: com.frzzy.tinystream
+        "ENABLE_HARDENED_RUNTIME[sdk=macosx*]": YES
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         ARCHS: arm64

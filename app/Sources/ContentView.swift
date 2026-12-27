@@ -149,6 +149,7 @@ struct HomeView: View {
 
             Section {
                 Link("Source Code", destination: URL(string: "https://github.com/frzzyone/tinystream")!)
+                Link("Open-Source Components", destination: URL(string: "https://github.com/frzzyone/tinystream/blob/main/THIRD-PARTY-NOTICES.txt")!)
                 DisclosureGroup("Licence") {
                     Text(Self.licence).font(.caption).textSelection(.enabled)
                 }

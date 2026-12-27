@@ -9,8 +9,10 @@ case $1 in
   *) print -u2 "unknown platform: $1"; exit 1 ;;
 esac
 # A clean environment: Xcode's SDKROOT would break build scripts that run on the Mac.
+# The remapped paths keep the builder's folder names out of the app.
 env -i HOME="$HOME" PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" $min \
   DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" \
+  RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=${PWD:h}=/tinystream" \
   cargo +1.100.1 build --release --locked --lib --target $target
 mkdir -p lib/$1
 cmp -s target/$target/release/libtinystream.a lib/$1/libtinystream.a ||

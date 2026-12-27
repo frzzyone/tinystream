@@ -2,3 +2,4 @@
 /outpace/
 /app/*.xcodeproj/
 /app/icon-options/
+/build/

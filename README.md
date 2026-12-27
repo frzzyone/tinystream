@@ -23,8 +23,12 @@ streams you have the right to watch.
 
 ## Get it
 
-There is no download, App Store version or public TestFlight yet: for now you build it yourself, as
-described below.
+**Mac:** download
+[TinyStream.zip](https://github.com/frzzyone/tinystream/releases/latest/download/TinyStream.zip),
+open it and move TinyStream to Applications. The app is signed and has been checked by Apple.
+
+**iPhone and iPad:** there is no App Store version or public TestFlight yet, so you have to build it
+yourself, as described below.
 
 ## Good to know
 
@@ -71,6 +75,12 @@ Raise `CURRENT_PROJECT_VERSION` in `app/project.yml`, then, in `app`:
 
 It signs with an Apple Distribution certificate and a provisioning profile named "TinyStream App Store".
 
+### Mac download
+
+`scripts/release.sh` makes a signed and notarised `TinyStream.zip`. It publishes nothing;
+its first lines say what it needs.
+After changing the engine's dependencies, run `engine/notices.py` to refresh `THIRD-PARTY-NOTICES.txt`.
+
 ### What's where
 
 - `app/`: the SwiftUI app. `project.yml` describes the Xcode project.
@@ -85,5 +95,6 @@ Tests: `xcodebuild -scheme TinyStream -destination 'platform=macOS,arch=arm64' t
 The engine is [Outpace](https://github.com/outpace-stream/outpace-engine) 1.6.0, an independent
 open-source Ace Stream engine, with our changes to make it work inside an app and with Apple's player.
 
-TinyStream is licensed under the [GNU AGPL, version 3 or later](LICENSE), like Outpace. If you give
+TinyStream is licensed under the [GNU AGPL, version 3 or later](LICENSE), like Outpace.
+The engine's other components are listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). If you give
 the app to anyone, you must also offer them its source code.
