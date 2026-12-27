@@ -144,7 +144,7 @@ struct HomeView: View {
                 Toggle("Upload to other viewers while watching", isOn: $share)
                     .onChange(of: share) { Task { try? await Engine.shared.restart() } }
             } footer: {
-                Text("Off means TinyStream only downloads. Other viewers can see your IP address either way.")
+                Text("Off means Tinystream only downloads. Other viewers can see your IP address either way.")
             }
 
             Section {
@@ -156,7 +156,7 @@ struct HomeView: View {
             } header: {
                 Text("About")
             } footer: {
-                Text("TinyStream \(Self.version) is free software under the GNU AGPL, version 3 or later, and comes with no warranty. It is built on the Outpace engine.")
+                Text("Tinystream \(Self.version) is free software under the GNU AGPL, version 3 or later, and comes with no warranty. It is built on the Outpace engine.")
             }
         }
         .formStyle(.grouped)

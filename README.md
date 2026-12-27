@@ -1,6 +1,6 @@
 <img src="app/Assets.xcassets/AppIcon.appiconset/mac-256.png" width="96" alt="">
 
-# TinyStream
+# Tinystream
 
 A small, native Ace Stream player for Mac, iPhone and iPad, for people who already have an
 `acestream://` link and just want to watch it.
@@ -8,12 +8,13 @@ A small, native Ace Stream player for Mac, iPhone and iPad, for people who alrea
 - **Nothing else to install.** The streaming engine is built into the app: no Docker, no server,
   no separate player.
 - **Opens links directly.** Click an `acestream://` link, or paste one. Magnet links to Ace Stream
-  broadcasts work too.
+  broadcasts work too. A clicked link never plays without asking first.
+- **Keeps to itself.** Other programs on your device can't use the engine inside the app.
 - **Remembers what you watched.** Recent streams are one click away, and you can rename them.
 - **Smooth TV picture.** Interlaced broadcasts are deinterlaced on the graphics chip.
 - **Uploading is off** unless you turn it on.
 
-TinyStream comes with no channels, links or search. It isn't affiliated with Ace Stream. Only watch
+Tinystream comes with no channels, links or search. It isn't affiliated with Ace Stream. Only watch
 streams you have the right to watch.
 
 ## What you need
@@ -24,8 +25,8 @@ streams you have the right to watch.
 ## Get it
 
 **Mac:** download
-[TinyStream.zip](https://github.com/frzzyone/tinystream/releases/latest/download/TinyStream.zip),
-open it and move TinyStream to Applications. The app is signed and has been checked by Apple.
+[Tinystream.zip](https://github.com/frzzyone/tinystream/releases/latest/download/Tinystream.zip),
+open it and move Tinystream to Applications. The app is signed and has been checked by Apple.
 
 **iPhone and iPad:** there is no App Store version or public TestFlight yet, so you have to build it
 yourself, as described below.
@@ -53,12 +54,12 @@ Get the engine's source and apply our changes to it:
 Mac:
 
     cd app && xcodegen
-    xcodebuild -scheme TinyStream -configuration Release -destination 'platform=macOS,arch=arm64' -derivedDataPath build
+    xcodebuild -scheme Tinystream -configuration Release -destination 'platform=macOS,arch=arm64' -derivedDataPath build
 
 The app is then in `app/build/Build/Products/Release/`. Move it to Applications.
 
 iPhone or iPad: change `com.frzzy.tinystream` in `app/project.yml` to an identifier of your own, run
-`xcodegen` in `app`, open `TinyStream.xcodeproj` in Xcode, pick your team under Signing, and run.
+`xcodegen` in `app`, open `Tinystream.xcodeproj` in Xcode, pick your team under Signing, and run.
 
 If `xcodebuild` can't find Xcode, first run
 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
@@ -68,16 +69,16 @@ If `xcodebuild` can't find Xcode, first run
 Raise `CURRENT_PROJECT_VERSION` in `app/project.yml`, then, in `app`:
 
     xcodegen
-    xcodebuild -scheme TinyStream -configuration Release -destination generic/platform=iOS \
-      -archivePath build/TinyStream.xcarchive DEVELOPMENT_TEAM=<team ID> archive
-    xcodebuild -exportArchive -archivePath build/TinyStream.xcarchive -exportOptionsPlist testflight.plist -exportPath build/upload \
+    xcodebuild -scheme Tinystream -configuration Release -destination generic/platform=iOS \
+      -archivePath build/Tinystream.xcarchive DEVELOPMENT_TEAM=<team ID> archive
+    xcodebuild -exportArchive -archivePath build/Tinystream.xcarchive -exportOptionsPlist testflight.plist -exportPath build/upload \
       -authenticationKeyPath <AuthKey_….p8> -authenticationKeyID <key ID> -authenticationKeyIssuerID <issuer ID>
 
 It signs with an Apple Distribution certificate and a provisioning profile named "TinyStream App Store".
 
 ### Mac download
 
-`scripts/release.sh` makes a signed and notarised `TinyStream.zip`. It publishes nothing;
+`scripts/release.sh` makes a signed and notarised `Tinystream.zip`. It publishes nothing;
 its first lines say what it needs.
 After changing the engine's dependencies, run `engine/notices.py` to refresh `THIRD-PARTY-NOTICES.txt`.
 
@@ -87,7 +88,7 @@ After changing the engine's dependencies, run `engine/notices.py` to refresh `TH
 - `engine/`: puts the engine inside the app. `outpace.patch` holds our changes to it.
 - `test/feed.py`: makes a synthetic TV feed and pushes it to a running engine.
 
-Tests: `xcodebuild -scheme TinyStream -destination 'platform=macOS,arch=arm64' test` in `app`,
+Tests: `xcodebuild -scheme Tinystream -destination 'platform=macOS,arch=arm64' test` in `app`,
 `cargo test` in `engine`, and `cargo test -p ace-media` in `outpace`.
 
 ## Licence and credits
@@ -95,6 +96,6 @@ Tests: `xcodebuild -scheme TinyStream -destination 'platform=macOS,arch=arm64' t
 The engine is [Outpace](https://github.com/outpace-stream/outpace-engine) 1.6.0, an independent
 open-source Ace Stream engine, with our changes to make it work inside an app and with Apple's player.
 
-TinyStream is licensed under the [GNU AGPL, version 3 or later](LICENSE), like Outpace.
+Tinystream is licensed under the [GNU AGPL, version 3 or later](LICENSE), like Outpace.
 The engine's other components are listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). If you give
 the app to anyone, you must also offer them its source code.

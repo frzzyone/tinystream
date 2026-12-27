@@ -1,10 +1,12 @@
 import Foundation
-import TinyStreamEngine
+import TinystreamEngine
 
 /// The streaming engine, running inside this app and reachable only from this device.
 actor Engine {
     static let shared = Engine()
     private var port: UInt16 = 0
+    /// Starts every address. Other programs on this device can reach the port, but not guess this.
+    private var key = ""
 
     struct Failure: LocalizedError {
         let errorDescription: String?
@@ -45,10 +47,12 @@ actor Engine {
     }
 
     func restart() throws {
+        // The app’s old spelling: on iOS another case is another folder.
         let dir = URL.applicationSupportDirectory.appending(path: "TinyStream")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        port = tinystream_start(dir.path(percentEncoded: false), UserDefaults.standard.bool(forKey: "share"))
-        if port == 0 { throw Failure("The streaming engine didn’t start. Quit TinyStream and open it again.") }
+        key = UUID().uuidString
+        port = tinystream_start(dir.path(percentEncoded: false), UserDefaults.standard.bool(forKey: "share"), key)
+        if port == 0 { throw Failure("The streaming engine didn’t start. Quit Tinystream and open it again.") }
     }
 
     private func isHealthy() async -> Bool {
@@ -62,7 +66,7 @@ actor Engine {
         return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
 
-    private func url(_ path: String) -> URL { URL(string: "http://127.0.0.1:\(port)/\(path)")! }
+    private func url(_ path: String) -> URL { URL(string: "http://127.0.0.1:\(port)/\(key)/\(path)")! }
 
     /// Connect to a stream and wait until it can play.
     func open(_ link: StreamLink) async throws -> Stream {
@@ -73,7 +77,7 @@ actor Engine {
         case 200:
             let text = String(decoding: data, as: UTF8.self)
             guard text.contains("#EXT-X-MAP") else {
-                throw Failure("This stream’s video format isn’t supported. TinyStream plays H.264 video.")
+                throw Failure("This stream’s video format isn’t supported. Tinystream plays H.264 video.")
             }
             return Stream(url: playlist, isSilent: text.contains("# audio-dropped"),
                           isInterlaced: text.contains("# interlaced"))
@@ -87,7 +91,7 @@ actor Engine {
 
     private static func message(for code: String?) -> String {
         switch code {
-        case "protected": "This stream is encrypted, so TinyStream can’t play it."
+        case "protected": "This stream is encrypted, so Tinystream can’t play it."
         case "no_peers": "No one is sharing this stream right now."
         case "network": "The network can’t be reached. Check your connection and try again."
         case "no_space": "There isn’t enough free storage to play this stream."

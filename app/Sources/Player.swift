@@ -46,7 +46,9 @@ final class Player {
         #endif
     }
 
-    var title: String { recents.first { $0.link == link }?.title ?? "TinyStream" }
+    var title: String { link.map(name(of:)) ?? "Tinystream" }
+
+    func name(of link: StreamLink) -> String { (recents.first { $0.link == link } ?? Recent(link: link)).title }
 
     // MARK: Playback
 

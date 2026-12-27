@@ -38,7 +38,7 @@ for p in sorted(crates.values(), key=lambda p: (p["name"], p["version"])):
         texts.setdefault(re.sub(r"\s+", " ", text), (text, []))[1].append(name)
 
 rule = "\n\n" + "=" * 78 + "\n\n"
-out = ["TinyStream includes Outpace (GNU AGPL, version 3 or later; see LICENSE), the Rust standard\n"
+out = ["Tinystream includes Outpace (GNU AGPL, version 3 or later; see LICENSE), the Rust standard\n"
        "library (MIT or Apache 2.0, https://www.rust-lang.org) and the open-source components below."]
 if bare:
     out.append("These name their licence but include no licence file:\n\n" + "\n".join(bare))

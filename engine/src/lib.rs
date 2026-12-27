@@ -1,4 +1,4 @@
-//! Runs the Outpace engine inside the TinyStream app. See `tinystream.h`.
+//! Runs the Outpace engine inside the Tinystream app. See `tinystream.h`.
 use std::ffi::{c_char, CStr};
 use std::sync::{mpsc, Mutex};
 use std::thread::JoinHandle;
@@ -17,16 +17,27 @@ static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// Start the engine, first stopping any running one. Returns its loopback port, or 0.
 ///
 /// # Safety
-/// `data_dir` must be a valid NUL-terminated string.
+/// `data_dir` and `key` must be valid NUL-terminated strings.
 #[no_mangle]
-pub unsafe extern "C" fn tinystream_start(data_dir: *const c_char, share: bool) -> u16 {
-    let Ok(dir) = unsafe { CStr::from_ptr(data_dir) }.to_str() else {
+pub unsafe extern "C" fn tinystream_start(
+    data_dir: *const c_char,
+    share: bool,
+    key: *const c_char,
+) -> u16 {
+    let text = |p| unsafe { CStr::from_ptr(p) }.to_str();
+    let (Ok(dir), Ok(key)) = (text(data_dir), text(key)) else {
         return 0;
     };
-    start(dir, share)
+    start(dir, share, key)
 }
 
-pub fn start(data_dir: &str, share: bool) -> u16 {
+/// The engine serves only addresses that start with `/{key}/`: every program on the device can
+/// reach its port.
+pub fn start(data_dir: &str, share: bool, key: &str) -> u16 {
+    if key.is_empty() {
+        return 0;
+    }
+    let key = key.to_owned();
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = running.take() {
         let _ = old.stop.send(());
@@ -43,7 +54,6 @@ pub fn start(data_dir: &str, share: bool) -> u16 {
     let share = if share { "1" } else { "0" };
     for (key, value) in [
         ("OUTPACE_BIND", format!("127.0.0.1:{port}").as_str()),
-        ("OUTPACE_RTMP_BIND", "127.0.0.1:0"),
         ("OUTPACE_DATA_DIR", data_dir),
         ("OUTPACE_CACHE_DIR", &format!("{data_dir}/cache")),
         // Uploading only answers peers we already use; never listen for strangers.
@@ -72,7 +82,8 @@ pub fn start(data_dir: &str, share: bool) -> u16 {
         let served = runtime.block_on(async {
             let config = ace_engine::runtime::config_from_env()?;
             let peers = ace_engine::runtime::bootstrap_peers_from_env();
-            let engine = ace_engine::runtime::build_runtime(config, peers).await?;
+            let mut engine = ace_engine::runtime::build_runtime(config, peers).await?;
+            engine.http_key = Some(key);
             let (stopping, stop_began) = tokio::sync::oneshot::channel();
             let serve = ace_engine::runtime::serve_http_with_shutdown(
                 engine,
@@ -115,10 +126,14 @@ mod tests {
     use std::io::{Read, Write};
 
     fn healthy(port: u16) -> bool {
+        answers(port, "/key/healthz")
+    }
+
+    fn answers(port: u16, path: &str) -> bool {
         let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
             return false;
         };
-        let request = format!("GET /healthz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         let mut reply = String::new();
         s.write_all(request.as_bytes()).is_ok()
             && s.read_to_string(&mut reply).is_ok()
@@ -136,9 +151,18 @@ mod tests {
         std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:9"); // stay offline
         let dir = std::env::temp_dir().join(format!("tinystream-{}", std::process::id()));
         let dir = dir.to_str().unwrap();
-        let first = super::start(dir, false);
+        let first = super::start(dir, false, "key");
         assert!(first != 0 && healthy(first) && !uploads());
-        let second = super::start(dir, true);
+        for path in [
+            "/healthz",
+            "/streams",
+            "/properties",
+            "/kez/healthz",
+            "//healthz",
+        ] {
+            assert!(!answers(first, path), "{path}");
+        }
+        let second = super::start(dir, true, "key");
         assert!(second != 0 && healthy(second) && uploads());
         assert!(!healthy(first));
     }

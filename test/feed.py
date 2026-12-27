@@ -6,6 +6,7 @@ beyond 127.0.0.1).
                                       no IDR frames and no random_access_indicator, like many
                                       real TV feeds.
   feed.py push <in.ts> <engine-url>   Send it to a running engine in real time and print the link.
+                                      The url ends with the engine's key, like http://127.0.0.1:1234/test
 
 Run the engine with OUTPACE_PRIVATE_PEERS=127.0.0.1:9 so the test broadcast is never announced.
 """
@@ -83,19 +84,19 @@ def paced(path):
 
 
 def push(path, engine):
-    host = urllib.parse.urlsplit(engine).netloc
+    host, key = urllib.parse.urlsplit(engine)[1:3]
 
     def announce():
         time.sleep(2)
         c = http.client.HTTPConnection(host, timeout=10)
-        c.request("GET", "/broadcasts")
+        c.request("GET", key + "/broadcasts")
         for b in json.load(c.getresponse())["broadcasts"]:
             if b["name"] == "testfeed":
                 print("acestream://" + b["content_id"], flush=True)
 
     threading.Thread(target=announce, daemon=True).start()
     c = http.client.HTTPConnection(host, timeout=60)
-    c.request("PUT", "/broadcast/testfeed", body=paced(path), encode_chunked=True,
+    c.request("PUT", key + "/broadcast/testfeed", body=paced(path), encode_chunked=True,
               headers={"Transfer-Encoding": "chunked"})
     print(c.getresponse().read().decode(), flush=True)
 

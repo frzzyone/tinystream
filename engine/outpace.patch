@@ -262,6 +262,133 @@ index 3a1e826..597f805 100644
      #[test]
      fn playlist_and_valid_segment_reads_refresh_activity() {
          let p = pkg();
+diff --git a/crates/ace-engine/src/http/guards.rs b/crates/ace-engine/src/http/guards.rs
+index 48b817c..4a4f3ce 100644
+--- a/crates/ace-engine/src/http/guards.rs
++++ b/crates/ace-engine/src/http/guards.rs
+@@ -9,7 +9,7 @@ use super::host_guard::HostGuard;
+ use super::media_cors::{preflight, CorsFuture, Decision, MediaCors};
+ use crate::config::Config;
+ use axum::body::Body;
+-use axum::http::{Method, Request, StatusCode};
++use axum::http::{Method, Request, StatusCode, Uri};
+ use axum::response::{IntoResponse, Response};
+ use axum::routing::future::RouteFuture;
+ use std::convert::Infallible;
+@@ -100,6 +100,7 @@ struct Dispatch {
+     plain: axum::Router,
+     tracked: axum::Router,
+     guards: GuardsRx,
++    key: Option<String>,
+ }
+ 
+ impl GuardedApp {
+@@ -108,15 +109,48 @@ impl GuardedApp {
+         app: axum::Router,
+         instrument: impl FnOnce(axum::Router) -> axum::Router,
+         guards: GuardsRx,
++    ) -> Self {
++        Self::with_key(app, instrument, guards, None)
++    }
++
++    /// [`Self::new`], serving only paths that start with `/{key}` when there is a key. Any other
++    /// request gets the empty `404` of an unknown path. Playlists name their segments relative to
++    /// themselves, so a player given one keyed address needs nothing else.
++    pub fn with_key(
++        app: axum::Router,
++        instrument: impl FnOnce(axum::Router) -> axum::Router,
++        guards: GuardsRx,
++        key: Option<String>,
+     ) -> Self {
+         Self(Arc::new(Dispatch {
+             plain: app.clone(),
+             tracked: instrument(app),
+             guards,
++            key,
+         }))
+     }
+ }
+ 
++/// `uri` without its leading `/{key}`, or `None` when it does not start with exactly that.
++fn unlock(uri: &Uri, key: &str) -> Option<Uri> {
++    let (given, rest) = uri
++        .path_and_query()?
++        .as_str()
++        .strip_prefix('/')?
++        .split_once('/')?;
++    // Compare every byte, so the time taken says nothing about the key.
++    let differs = given.len() != key.len()
++        || given
++            .bytes()
++            .zip(key.bytes())
++            .fold(0, |d, (a, b)| d | (a ^ b))
++            != 0;
++    if differs {
++        return None;
++    }
++    format!("/{rest}").parse().ok()
++}
++
+ impl tower_service::Service<Request<Body>> for GuardedApp {
+     type Response = Response;
+     type Error = Infallible;
+@@ -133,9 +167,15 @@ impl tower_service::Service<Request<Body>> for GuardedApp {
+         std::task::Poll::Ready(Ok(()))
+     }
+ 
+-    fn call(&mut self, request: Request<Body>) -> Self::Future {
++    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+         use futures::future::Either;
+         let refuse = |response| Either::Left(std::future::ready(Ok(response)));
++        if let Some(key) = &self.0.key {
++            match unlock(request.uri(), key) {
++                Some(uri) => *request.uri_mut() = uri,
++                None => return refuse(StatusCode::NOT_FOUND.into_response()),
++            }
++        }
+         let (annotation, metrics) = {
+             // One read of the current guards, released before the route runs.
+             let guards = self.0.guards.borrow();
+@@ -296,6 +336,39 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn a_key_is_needed_when_there_is_one() {
++        let (_tx, guards) = watch::channel(Arc::new(HttpGuards::default()));
++        let routes = Router::new().route("/a/{b}", get(|uri: Uri| async move { uri.to_string() }));
++        let app = GuardedApp::with_key(routes, |app| app, guards, Some("k3y".into()));
++        let send = |path: &str| {
++            let request = Request::get(path).body(Body::empty()).unwrap();
++            app.clone().oneshot(request)
++        };
++        for path in [
++            "/a/b",
++            "/",
++            "/k3y",
++            "/k3",
++            "//a/b",
++            "/k3x/a/b",
++            "/k3y0/a/b",
++            "/K3Y/a/b",
++            "/a/b?k3y",
++            "/x/k3y/a/b",
++        ] {
++            assert_eq!(
++                send(path).await.unwrap().status(),
++                StatusCode::NOT_FOUND,
++                "{path}"
++            );
++        }
++        let answer = send("/k3y/a/b?c=d").await.unwrap();
++        assert_eq!(answer.status(), StatusCode::OK);
++        let body = axum::body::to_bytes(answer.into_body(), 99).await.unwrap();
++        assert_eq!(body, "/a/b?c=d");
++    }
++
+     /// Every gated path, and the ungated paths next to them.
+     #[test]
+     fn route_gates_cover_exactly_the_gated_routes() {
 diff --git a/crates/ace-engine/src/http/streams.rs b/crates/ace-engine/src/http/streams.rs
 index 5d2c5ab..c7474f3 100644
 --- a/crates/ace-engine/src/http/streams.rs
@@ -332,10 +459,28 @@ index 5d2c5ab..c7474f3 100644
                  // access promote the URL to the `icyx://` (Icecast) scheme and treat the body as
                  // a raw audio stream, so the HLS demux never loads and playback busy-loops the
 diff --git a/crates/ace-engine/src/runtime.rs b/crates/ace-engine/src/runtime.rs
-index 4462cee..c0b491d 100644
+index 4462cee..907da69 100644
 --- a/crates/ace-engine/src/runtime.rs
 +++ b/crates/ace-engine/src/runtime.rs
-@@ -1354,9 +1354,9 @@ pub async fn serve_http(runtime: EngineRuntime) -> Result<(), Box<dyn std::error
+@@ -44,6 +44,9 @@ pub struct BroadcastIngestUrls {
+ 
+ pub struct EngineRuntime {
+     pub config: Config,
++    /// Set by an app that embeds the engine: the HTTP API then serves only paths under
++    /// `/{key}`, and the RTMP listener, which has no such check, stays off.
++    pub http_key: Option<String>,
+     pub networks: Vec<String>,
+     pub manager: Arc<StreamManager>,
+     pub seed_registry: ace_swarm::listen::SeedRegistry,
+@@ -1325,6 +1328,7 @@ pub async fn build_runtime(
+     ));
+     Ok(EngineRuntime {
+         config,
++        http_key: None,
+         networks,
+         manager,
+         seed_registry,
+@@ -1354,9 +1358,9 @@ pub async fn serve_http(runtime: EngineRuntime) -> Result<(), Box<dyn std::error
  }
  
  /// [`serve_http`] with a caller-supplied shutdown trigger instead of Ctrl+C/SIGTERM, for
@@ -347,6 +492,50 @@ index 4462cee..c0b491d 100644
  pub async fn serve_http_with_shutdown(
      runtime: EngineRuntime,
      shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+@@ -1498,6 +1502,7 @@ async fn serve_http_inner(
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     let EngineRuntime {
+         config,
++        http_key,
+         networks,
+         manager,
+         seed_registry,
+@@ -1652,13 +1657,15 @@ async fn serve_http_inner(
+         listeners.srt_completion().await,
+         srt_failed.clone(),
+     ));
+-    listeners
+-        .start_rtmp(config.rtmp_bind, !config.support_sources.is_empty())
+-        .await?;
+-    eprintln!(
+-        "outpace: RTMP ingest listening on rtmp://{}/live/<name>",
+-        config.rtmp_bind
+-    );
++    if http_key.is_none() {
++        listeners
++            .start_rtmp(config.rtmp_bind, !config.support_sources.is_empty())
++            .await?;
++        eprintln!(
++            "outpace: RTMP ingest listening on rtmp://{}/live/<name>",
++            config.rtmp_bind
++        );
++    }
+     eprintln!(
+         "outpace: listening on http://{} networks={:?}",
+         config.bind, networks
+@@ -1722,10 +1729,11 @@ async fn serve_http_inner(
+         app = crate::props::api::mount_store(app, properties);
+         // The Host guard, media CORS, the route gates and the metrics switch, read live from
+         // the properties store.
+-        let app = crate::http::guards::GuardedApp::new(
++        let app = crate::http::guards::GuardedApp::with_key(
+             app,
+             |app| crate::metrics::instrument(app, manager, &networks),
+             guards,
++            http_key,
+         );
+         if let Some(ready) = ready {
+             ready();
 diff --git a/crates/ace-engine/src/runtime/hangup.rs b/crates/ace-engine/src/runtime/hangup.rs
 index cbf3f18..8e3f4a1 100644
 --- a/crates/ace-engine/src/runtime/hangup.rs

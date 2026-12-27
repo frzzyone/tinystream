@@ -1,4 +1,4 @@
-TinyStream includes Outpace (GNU AGPL, version 3 or later; see LICENSE), the Rust standard
+Tinystream includes Outpace (GNU AGPL, version 3 or later; see LICENSE), the Rust standard
 library (MIT or Apache 2.0, https://www.rust-lang.org) and the open-source components below.
 
 ==============================================================================

@@ -1,21 +1,21 @@
-name: TinyStream
+name: Tinystream
 options:
   bundleIdPrefix: local.tinystream
   deploymentTarget: { macOS: "15.0", iOS: "18.0" }
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "11"
+    MARKETING_VERSION: "0.1.1"
+    CURRENT_PROJECT_VERSION: "12"
 targets:
-  TinyStream:
+  Tinystream:
     type: application
     supportedDestinations: [macOS, iOS]
     sources: [Sources, Assets.xcassets, { path: ../LICENSE, buildPhase: resources }, { path: ../THIRD-PARTY-NOTICES.txt, buildPhase: resources }]
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: TinyStream
+        CFBundleDisplayName: Tinystream
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleURLTypes:
@@ -49,12 +49,12 @@ targets:
         script: '"$SRCROOT/../engine/build.sh" "$PLATFORM_NAME"'
         basedOnDependencyAnalysis: false
         outputFiles: ["$(SRCROOT)/../engine/lib/$(PLATFORM_NAME)/libtinystream.a"]
-  TinyStreamTests:
+  TinystreamTests:
     type: bundle.unit-test
     platform: macOS
     sources: [Tests, Sources/StreamLink.swift]
     settings: { base: { GENERATE_INFOPLIST_FILE: YES, "CODE_SIGN_IDENTITY[sdk=macosx*]": "-" } }
 schemes:
-  TinyStream:
-    build: { targets: { TinyStream: all } }
-    test: { targets: [TinyStreamTests] }
+  Tinystream:
+    build: { targets: { Tinystream: all } }
+    test: { targets: [TinystreamTests] }
