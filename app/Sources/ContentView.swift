@@ -102,6 +102,11 @@ struct HomeView: View {
     @State private var newName = ""
     @AppStorage("share") private var share = false
 
+    private static let licence = Bundle.main.url(forResource: "LICENSE", withExtension: nil)
+        .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "https://www.gnu.org/licenses/agpl-3.0.txt"
+    private static let version = ["CFBundleShortVersionString", "CFBundleVersion"]
+        .compactMap { Bundle.main.object(forInfoDictionaryKey: $0) as? String }.joined(separator: " build ")
+
     var body: some View {
         Form {
             Section {
@@ -140,6 +145,17 @@ struct HomeView: View {
                     .onChange(of: share) { Task { try? await Engine.shared.restart() } }
             } footer: {
                 Text("Off means TinyStream only downloads. Other viewers can see your IP address either way.")
+            }
+
+            Section {
+                Link("Source Code", destination: URL(string: "https://github.com/frzzyone/tinystream")!)
+                DisclosureGroup("Licence") {
+                    Text(Self.licence).font(.caption).textSelection(.enabled)
+                }
+            } header: {
+                Text("About")
+            } footer: {
+                Text("TinyStream \(Self.version) is free software under the GNU AGPL, version 3 or later, and comes with no warranty. It is built on the Outpace engine.")
             }
         }
         .formStyle(.grouped)
