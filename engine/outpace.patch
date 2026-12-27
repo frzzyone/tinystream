@@ -1,0 +1,1757 @@
+diff --git a/crates/ace-engine/src/hls.rs b/crates/ace-engine/src/hls.rs
+index 3a1e826..597f805 100644
+--- a/crates/ace-engine/src/hls.rs
++++ b/crates/ace-engine/src/hls.rs
+@@ -23,7 +23,7 @@ use ace_media::mpegts::{
+     ts_pid, ts_timing, ClockObservation, SelectedPcrClock, TsTiming, VideoAccessPointState,
+ };
+ use bytes::Bytes;
+-use std::collections::VecDeque;
++use std::collections::{BTreeMap, VecDeque};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+@@ -53,6 +53,8 @@ pub(crate) enum AudioChoice {
+ 
+ pub struct HlsPackager {
+     state: Mutex<HlsState>,
++    /// Lock before `state`.
++    fmp4: Mutex<Fmp4Window>,
+     ready: tokio::sync::Notify,
+     /// Hard packet ceiling for every segment. PCR/random-access timing may cut earlier, but never
+     /// later, so configuration-time retained-memory calculations match the runtime invariant.
+@@ -112,6 +114,29 @@ struct HlsState {
+     ended: bool,
+ }
+ 
++/// Filled in sequence order, and only when an fMP4 playlist is requested.
++#[derive(Default)]
++struct Fmp4Window {
++    /// Retained segments, by sequence; `None` marks an unsupported one. Pruned with the window.
++    segments: BTreeMap<u64, Option<Fmp4Segment>>,
++    timeline: ace_media::fmp4::Timeline,
++    /// Init segment of the latest repackaged segment.
++    init_name: String,
++    /// Format switches among the pruned segments.
++    pruned_switches: u64,
++}
++
++struct Fmp4Segment {
++    /// A new init segment where the source had no discontinuity, such as when sound starts late.
++    switch: bool,
++    init: Bytes,
++    init_name: String,
++    media: Bytes,
++    audio_dropped: bool,
++    interlaced: bool,
++}
++
++#[derive(Clone)]
+ struct HlsSegment {
+     bytes: Bytes,
+     duration: f32,
+@@ -124,6 +149,28 @@ struct BufferedAccessPoint {
+     timing: TsTiming,
+ }
+ 
++impl Fmp4Segment {
++    fn new(
++        segment: &[u8],
++        next: Option<&[u8]>,
++        seq: u64,
++        timeline: &mut ace_media::fmp4::Timeline,
++    ) -> Option<Self> {
++        use std::hash::{DefaultHasher, Hasher};
++        let made = ace_media::fmp4::remux(segment, next, seq as u32, timeline)?;
++        let mut hash = DefaultHasher::new();
++        hash.write(&made.init);
++        Some(Self {
++            switch: false,
++            init_name: format!("init-{:016x}.mp4", hash.finish()),
++            init: made.init.into(),
++            media: made.media.into(),
++            audio_dropped: made.audio_dropped,
++            interlaced: made.interlaced,
++        })
++    }
++}
++
+ impl HlsPackager {
+     fn new(config: HlsConfig, service_name: Option<String>) -> Arc<HlsPackager> {
+         let seg_packets = config.segment_packets.max(3);
+@@ -145,6 +192,7 @@ impl HlsPackager {
+         }
+         access.enable_mpeg2();
+         Arc::new(HlsPackager {
++            fmp4: Mutex::default(),
+             state: Mutex::new(HlsState {
+                 generation: GenerationId(0),
+                 status: HlsStatus::Starting,
+@@ -1139,6 +1187,99 @@ impl HlsPackager {
+         }
+     }
+ 
++    /// Render the live window with fMP4 segments, or `None` when no segment can be repackaged
++    /// (see [`ace_media::fmp4`]). A segment is listed once its successor exists, because the
++    /// successor holds the end of its last audio frame.
++    pub fn fmp4_playlist(&self, segment_prefix: &str) -> Option<String> {
++        let mut window = self.fmp4.lock().unwrap();
++        let window = &mut *window;
++        let (first, mut discontinuities, target, ended, segments) = {
++            let mut st = self.state.lock().unwrap();
++            st.last_access = Some(Instant::now());
++            (
++                st.media_seq,
++                st.discontinuity_sequence,
++                st.max_segment_duration.ceil() as u64,
++                st.ended,
++                st.segments.iter().cloned().collect::<Vec<_>>(),
++            )
++        };
++        window.segments.retain(|seq, segment| {
++            let keep = *seq >= first;
++            let switch = segment.as_ref().is_some_and(|s| s.switch);
++            window.pruned_switches += u64::from(!keep && switch);
++            keep
++        });
++        discontinuities += window.pruned_switches;
++        let mut out = format!(
++            "#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:{target}\n\
++             #EXT-X-MEDIA-SEQUENCE:{first}\n"
++        );
++        if discontinuities != 0 {
++            out.push_str(&format!(
++                "#EXT-X-DISCONTINUITY-SEQUENCE:{discontinuities}\n"
++            ));
++        }
++        let listed = segments.len() - usize::from(!ended && !segments.is_empty());
++        let mut map = String::new();
++        for (i, segment) in segments[..listed].iter().enumerate() {
++            let seq = first + i as u64;
++            let converted = window.segments.entry(seq).or_insert_with(|| {
++                if segment.discontinuity {
++                    window.timeline = Default::default();
++                }
++                let next = segments.get(i + 1).filter(|next| !next.discontinuity);
++                let next = next.map(|n| &n.bytes[..]);
++                let mut made = Fmp4Segment::new(&segment.bytes, next, seq, &mut window.timeline)?;
++                let known = std::mem::replace(&mut window.init_name, made.init_name.clone());
++                made.switch =
++                    !segment.discontinuity && !known.is_empty() && known != made.init_name;
++                Some(made)
++            });
++            if segment.discontinuity || converted.as_ref().is_some_and(|s| s.switch) {
++                out.push_str("#EXT-X-DISCONTINUITY\n");
++            }
++            match converted {
++                Some(converted) if converted.init_name != map => {
++                    map.clone_from(&converted.init_name);
++                    if converted.audio_dropped {
++                        out.push_str("# audio-dropped\n"); // a comment players ignore
++                    }
++                    if converted.interlaced {
++                        out.push_str("# interlaced\n");
++                    }
++                    out.push_str(&format!("#EXT-X-MAP:URI=\"{segment_prefix}/{map}\"\n"));
++                }
++                Some(_) => {}
++                None => out.push_str("#EXT-X-GAP\n"),
++            }
++            out.push_str(&format!(
++                "#EXTINF:{:.3},\n{segment_prefix}/{seq}.m4s\n",
++                segment.duration
++            ));
++        }
++        if ended {
++            out.push_str("#EXT-X-ENDLIST\n");
++        }
++        (!map.is_empty()).then_some(out)
++    }
++
++    /// Fetch an fMP4 resource named by [`Self::fmp4_playlist`]: `{seq}.m4s` or an init segment.
++    pub fn fmp4_resource(&self, name: &str) -> Option<Bytes> {
++        let found = {
++            let cache = &self.fmp4.lock().unwrap().segments;
++            match name.strip_suffix(".m4s") {
++                Some(seq) => cache.get(&seq.parse().ok()?)?.as_ref()?.media.clone(),
++                None => {
++                    let mut known = cache.values().flatten();
++                    known.find(|s| s.init_name == name)?.init.clone()
++                }
++            }
++        };
++        self.record_native_access();
++        Some(found)
++    }
++
+     /// Fetch a retained segment by its absolute sequence number.
+     pub fn segment(&self, seq: u64) -> Option<Bytes> {
+         let mut st = self.state.lock().unwrap();
+@@ -2466,6 +2607,74 @@ mod tests {
+         assert!(playlist.contains("#EXT-X-START:TIME-OFFSET=-29.000,PRECISE=NO"));
+     }
+ 
++    #[test]
++    fn fmp4_playlist_marks_where_sound_starts_and_stops() {
++        const VIDEO: [&[u8]; 4] = [
++            &[0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1], // PTS 0
++            &[
++                0, 0, 1, 0x67, 0x64, 0, 0x1f, 0xac, 0xd9, 0x40, 0x50, 5, 0xbb, 1, 0x10,
++            ],
++            &[0, 0, 3, 0, 0x10, 0, 0, 3, 3, 0x20, 0xf1, 0x83, 0x19, 0x60],
++            &[0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 1, 0x65, 0x88, 1, 2],
++        ];
++        // One 48 kHz stereo AAC frame of 16 bytes.
++        const AUDIO: &[u8] = &[
++            0, 0, 1, 0xc0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 0xff, 0xf1, 0x4c, 0x80, 2, 0x1f,
++            0xfc, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++        ];
++        let packet = |pid: u16, pes: &[u8]| {
++            let mut packet = vec![0xff; TS_PACKET];
++            let pad = 184 - pes.len();
++            packet[..4].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x30]);
++            packet[4..6].copy_from_slice(&[pad as u8 - 1, 0]);
++            packet[4 + pad..].copy_from_slice(pes);
++            packet
++        };
++        let segment = |sound: bool| HlsSegment {
++            bytes: [
++                pat(PMT_PID),
++                audio_pmt(&[0x0f], 0x101),
++                packet(0x101, &VIDEO.concat()),
++                if sound { packet(0x102, AUDIO) } else { vec![] },
++            ]
++            .concat()
++            .into(),
++            duration: 1.0,
++            discontinuity: false,
++        };
++        let p = pkg();
++        let marks = |sounds: &[bool], first: u64| {
++            let mut st = p.state.lock().unwrap();
++            st.segments = sounds.iter().map(|sound| segment(*sound)).collect();
++            st.media_seq = first;
++            st.ended = true;
++            drop(st);
++            let playlist = p.fmp4_playlist("s").unwrap();
++            assert!(!playlist.contains("GAP"));
++            let lines = playlist.lines().filter_map(|line| match line {
++                _ if line.ends_with(".m4s") => Some("segment"),
++                _ if line.starts_with("#EXT-X-MAP") => Some("map"),
++                "#EXT-X-DISCONTINUITY" => Some("switch"),
++                "#EXT-X-DISCONTINUITY-SEQUENCE:1" => Some("one before"),
++                _ => None,
++            });
++            lines.collect::<Vec<_>>().join(" ")
++        };
++        assert_eq!(
++            marks(&[true, true, false, false, true], 0),
++            "map segment segment switch map segment segment switch map segment"
++        );
++        // Polling again changes nothing, and a switch that leaves the window is still counted.
++        assert_eq!(
++            marks(&[false, false, true], 2),
++            "switch map segment segment switch map segment"
++        );
++        assert_eq!(
++            marks(&[false, true], 3),
++            "one before map segment switch map segment"
++        );
++    }
++
+     #[test]
+     fn playlist_and_valid_segment_reads_refresh_activity() {
+         let p = pkg();
+diff --git a/crates/ace-engine/src/http/streams.rs b/crates/ace-engine/src/http/streams.rs
+index 5d2c5ab..c7474f3 100644
+--- a/crates/ace-engine/src/http/streams.rs
++++ b/crates/ace-engine/src/http/streams.rs
+@@ -486,9 +486,11 @@ pub(super) async fn stream_segment(
+     State(s): State<AppState>,
+     Path((network, id, seg)): Path<(String, String, String)>,
+ ) -> Response {
+-    let Some(seq) = seg.strip_suffix(".ts").and_then(|n| n.parse::<u64>().ok()) else {
++    let fmp4 = seg.ends_with(".m4s") || seg.ends_with(".mp4");
++    let seq = seg.strip_suffix(".ts").and_then(|n| n.parse::<u64>().ok());
++    if seq.is_none() && !fmp4 {
+         return StatusCode::NOT_FOUND.into_response();
+-    };
++    }
+     let id = match native_stream_id(&network, &id) {
+         Ok(id) => id,
+         Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+@@ -498,8 +500,12 @@ pub(super) async fn stream_segment(
+     let Some(pkg) = s.manager.get_hls(&network, &id).await else {
+         return StatusCode::NOT_FOUND.into_response();
+     };
+-    match pkg.segment(seq) {
+-        Some(bytes) => ([(header::CONTENT_TYPE, "video/mp2t")], bytes).into_response(),
++    let (kind, bytes) = match seq {
++        Some(seq) => ("video/mp2t", pkg.segment(seq)),
++        None => ("video/mp4", pkg.fmp4_resource(&seg)),
++    };
++    match bytes {
++        Some(bytes) => ([(header::CONTENT_TYPE, kind)], bytes).into_response(),
+         None => StatusCode::NOT_FOUND.into_response(),
+     }
+ }
+@@ -545,8 +551,9 @@ pub(super) fn start_error_response(status: StatusCode, error: &StartError) -> Re
+     }
+ }
+ 
+-/// `GET /streams/{network}/{id}` or `{id}.ts` (continuous MPEG-TS), or `.m3u8` (live HLS
+-/// playlist).
++/// `GET /streams/{network}/{id}` or `{id}.ts` (continuous MPEG-TS), `.m3u8` (live HLS
++/// playlist) or `.fmp4.m3u8` (the same with fMP4 segments, for Apple players; it falls back to
++/// the MPEG-TS playlist when the codecs cannot be repackaged).
+ pub(super) async fn stream_file(
+     State(s): State<AppState>,
+     client: ClientAddr,
+@@ -563,6 +570,10 @@ pub(super) async fn stream_file_with_hls_timeout(
+     timeout: Duration,
+ ) -> Response {
+     if let Some(id) = file.strip_suffix(".m3u8") {
++        let (id, fmp4) = match id.strip_suffix(".fmp4") {
++            Some(id) => (id, true),
++            None => (id, false),
++        };
+         let id = match native_stream_id(&network, id) {
+             Ok(id) => id,
+             Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+@@ -584,6 +595,12 @@ pub(super) async fn stream_file_with_hls_timeout(
+                     Ok(playlist) => playlist,
+                     Err(response) => return *response,
+                 };
++                let repackaged = if fmp4 {
++                    pkg.fmp4_playlist(&prefix)
++                } else {
++                    None
++                };
++                let playlist = repackaged.unwrap_or(playlist);
+                 // Deliberately no `icy-*` header here: on an HLS manifest it makes VLC's HTTP
+                 // access promote the URL to the `icyx://` (Icecast) scheme and treat the body as
+                 // a raw audio stream, so the HLS demux never loads and playback busy-loops the
+diff --git a/crates/ace-engine/src/runtime.rs b/crates/ace-engine/src/runtime.rs
+index 4462cee..c0b491d 100644
+--- a/crates/ace-engine/src/runtime.rs
++++ b/crates/ace-engine/src/runtime.rs
+@@ -1354,9 +1354,9 @@ pub async fn serve_http(runtime: EngineRuntime) -> Result<(), Box<dyn std::error
+ }
+ 
+ /// [`serve_http`] with a caller-supplied shutdown trigger instead of Ctrl+C/SIGTERM, for
+-/// service managers that deliver stop requests another way (the Windows SCM).
++/// service managers that deliver stop requests another way (the Windows SCM) and apps that embed
++/// the engine.
+ /// `ready` runs once every listener is bound and startup has succeeded, just before serving.
+-#[cfg(windows)]
+ pub async fn serve_http_with_shutdown(
+     runtime: EngineRuntime,
+     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+diff --git a/crates/ace-engine/src/runtime/hangup.rs b/crates/ace-engine/src/runtime/hangup.rs
+index cbf3f18..8e3f4a1 100644
+--- a/crates/ace-engine/src/runtime/hangup.rs
++++ b/crates/ace-engine/src/runtime/hangup.rs
+@@ -31,7 +31,6 @@ impl Drop for Hangup {
+ }
+ 
+ impl Hangup {
+-    #[cfg(any(test, not(unix)))]
+     pub(super) fn none() -> Self {
+         Self {
+             requested: Arc::default(),
+diff --git a/crates/ace-media/examples/remux.rs b/crates/ace-media/examples/remux.rs
+new file mode 100644
+index 0000000..69f8ee4
+--- /dev/null
++++ b/crates/ace-media/examples/remux.rs
+@@ -0,0 +1,18 @@
++//! `remux <out.mp4> <segment.ts>...`: join consecutive MPEG-TS segments as one fMP4 file.
++use std::io::Write;
++
++fn main() {
++    let mut args = std::env::args().skip(1);
++    let mut out = std::fs::File::create(args.next().expect("output path")).unwrap();
++    let segments: Vec<_> = args.map(|path| std::fs::read(path).unwrap()).collect();
++    let mut timeline = Default::default();
++    for (i, segment) in segments.iter().enumerate() {
++        let next = segments.get(i + 1).map(|next| &next[..]);
++        let made = ace_media::fmp4::remux(segment, next, i as u32, &mut timeline)
++            .expect("unsupported codecs");
++        if i == 0 {
++            out.write_all(&made.init).unwrap();
++        }
++        out.write_all(&made.media).unwrap();
++    }
++}
+diff --git a/crates/ace-media/src/fmp4.rs b/crates/ace-media/src/fmp4.rs
+new file mode 100644
+index 0000000..273766c
+--- /dev/null
++++ b/crates/ace-media/src/fmp4.rs
+@@ -0,0 +1,1269 @@
++//! Repackage finished live MPEG-TS segments as fragmented MP4, without re-encoding.
++//!
++//! Apple's players only start MPEG-TS video at an IDR picture. Broadcast feeds often have none:
++//! their keyframes are open-GOP I-pictures with a recovery point. fMP4 marks sync samples
++//! explicitly, so the same video plays. Supported: H.264 with AAC (ADTS), AC-3 or E-AC-3. Apple
++//! rejects MPEG audio (MP2, MP3) in MP4, so a stream with nothing else is repackaged without sound.
++//! Other video returns `None` and the caller keeps serving MPEG-TS.
++//!
++//! Each PES is one video sample, except that the two fields of a frame share one: Apple's decoder
++//! otherwise shows them as separate pictures.
++//! The 33-bit MPEG clock wraps every ~26.5 h; a [`Timeline`] counts on past it.
++
++use crate::mpegts::{ts_pid, TS_PACKET_LEN};
++
++const VIDEO_TIMESCALE: u32 = 90_000;
++const WRAP: i64 = 1 << 33;
++
++/// One segment as fMP4. Segments with the same codec setup have byte-identical `init`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Fmp4 {
++    pub init: Vec<u8>,
++    pub media: Vec<u8>,
++    /// The program has audio, but only in formats that cannot be repackaged.
++    pub audio_dropped: bool,
++    /// Frames may hold two fields, which Apple's player shows without deinterlacing.
++    pub interlaced: bool,
++}
++
++/// State shared by consecutive segments; start a new one at a discontinuity.
++#[derive(Debug, Default)]
++pub struct Timeline {
++    /// Decode time of the previous segment, counted on past clock wraps.
++    clock: Option<i64>,
++}
++
++/// Repackage `segment`. `next` is the segment that continues it, if any: PES packets and audio
++/// frames that straddle the cut are completed from it, and `next` skips what was taken.
++pub fn remux(
++    segment: &[u8],
++    next: Option<&[u8]>,
++    sequence: u32,
++    timeline: &mut Timeline,
++) -> Option<Fmp4> {
++    let program = Program::find(segment)?;
++    let video_pes = pes_list(segment, next, program.video);
++    let base = video_pes.iter().find_map(|p| p.dts)?;
++    // A step back past zero is a new clock, not a wrap.
++    let base = timeline
++        .clock
++        .map(|last| unwrap_clock(base, last))
++        .filter(|base| *base >= 0)
++        .unwrap_or(base);
++    let next_dts = next.and_then(|n| {
++        pes_list(n, None, program.video)
++            .iter()
++            .find_map(|p| p.dts)
++            .map(|dts| unwrap_clock(dts, base))
++    });
++    let video = Video::build(&video_pes, base, next_dts)?;
++    // Without a usable frame the segment is picture only. An empty audio track would keep the
++    // init segment, but Apple's player stops the picture to wait for the sound.
++    let audio = program
++        .audio
++        .and_then(|(pid, kind)| Audio::build(segment, next, pid, kind, base));
++    timeline.clock = Some(base);
++    Some(Fmp4 {
++        init: init_segment(&video, audio.as_ref()),
++        media: media_segment(&video, audio.as_ref(), sequence),
++        // Sound that arrives but cannot be read, unlike sound that is only late.
++        audio_dropped: program.audio_dropped
++            || audio.is_none()
++                && program
++                    .audio
++                    .is_some_and(|(pid, _)| pid_packets(segment, pid).next().is_some()),
++        interlaced: video.info.interlaced,
++    })
++}
++
++/// `clock` as the value nearest `base`, so a wrap inside a segment stays monotonic.
++fn unwrap_clock(clock: i64, base: i64) -> i64 {
++    base + (clock - base + WRAP / 2).rem_euclid(WRAP) - WRAP / 2
++}
++
++// ---- MPEG-TS ----
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum AudioKind {
++    Aac,
++    /// AC-3 or E-AC-3; the frame header tells them apart.
++    Dolby,
++}
++
++struct Program {
++    audio_dropped: bool,
++    video: u16,
++    audio: Option<(u16, AudioKind)>,
++}
++
++impl Program {
++    fn find(ts: &[u8]) -> Option<Self> {
++        let pmt_pid = sections(ts, 0).find_map(|s| {
++            // Skip the network PID entry (program 0).
++            s.get(8..s.len().checked_sub(4)?)?
++                .as_chunks::<4>()
++                .0
++                .iter()
++                .find(|e| e[0] != 0 || e[1] != 0)
++                .map(|e| u16::from_be_bytes([e[2] & 0x1f, e[3]]))
++        })?;
++        sections(ts, pmt_pid).find_map(Self::parse_pmt)
++    }
++
++    fn parse_pmt(s: &[u8]) -> Option<Self> {
++        if *s.first()? != 2 {
++            return None;
++        }
++        let end = s.len().checked_sub(4)?;
++        let mut at = 12 + length12(s.get(10..12)?);
++        let (mut video, mut audio, mut unsupported) = (None, None, false);
++        while at + 5 <= end {
++            let pid = u16::from_be_bytes([s[at + 1] & 0x1f, s[at + 2]]);
++            let info = length12(&s[at + 3..at + 5]);
++            let descriptors = s.get(at + 5..at + 5 + info)?;
++            let kind = match s[at] {
++                0x1b => {
++                    video = video.or(Some(pid));
++                    None
++                }
++                0x0f => Some(AudioKind::Aac),
++                0x03 | 0x04 | 0x11 => {
++                    unsupported = true;
++                    None
++                }
++                0x81 | 0x87 => Some(AudioKind::Dolby),
++                0x06 if has_dolby_descriptor(descriptors) => Some(AudioKind::Dolby),
++                _ => None,
++            };
++            audio = audio.or(kind.map(|kind| (pid, kind)));
++            at += 5 + info;
++        }
++        video.map(|video| Self {
++            audio_dropped: unsupported && audio.is_none(),
++            video,
++            audio,
++        })
++    }
++}
++
++fn length12(b: &[u8]) -> usize {
++    (b[0] as usize & 0x0f) << 8 | b[1] as usize
++}
++
++/// DVB AC-3 / E-AC-3 descriptors, or an AC-3 / E-AC-3 registration.
++fn has_dolby_descriptor(mut d: &[u8]) -> bool {
++    while let [tag, len, rest @ ..] = d {
++        let Some(body) = rest.get(..*len as usize) else {
++            return false;
++        };
++        if matches!(tag, 0x6a | 0x7a)
++            || (*tag == 5 && (body.starts_with(b"AC-3") || body.starts_with(b"EAC3")))
++        {
++            return true;
++        }
++        d = &rest[body.len()..];
++    }
++    false
++}
++
++fn payload(p: &[u8]) -> Option<&[u8]> {
++    match p[3] >> 4 & 3 {
++        1 => Some(&p[4..]),
++        3 => p.get(5 + p[4] as usize..),
++        _ => None,
++    }
++}
++
++fn starts_unit(p: &[u8]) -> bool {
++    p[1] & 0x40 != 0
++}
++
++fn pid_packets(ts: &[u8], pid: u16) -> impl Iterator<Item = &[u8]> {
++    ts.as_chunks::<TS_PACKET_LEN>()
++        .0
++        .iter()
++        .map(|p| &p[..])
++        .filter(move |p| p[0] == 0x47 && ts_pid(p) == pid)
++}
++
++/// Single-packet PSI sections, which is what the engine's own table prefix emits.
++fn sections(ts: &[u8], pid: u16) -> impl Iterator<Item = &[u8]> {
++    pid_packets(ts, pid)
++        .filter(|p| starts_unit(p))
++        .filter_map(|p| {
++            let body = payload(p)?;
++            let s = body.get(1 + *body.first()? as usize..)?;
++            s.get(..3 + length12(s.get(1..3)?))
++        })
++}
++
++struct Pes {
++    pts: Option<i64>,
++    dts: Option<i64>,
++    data: Vec<u8>,
++}
++
++impl Pes {
++    fn parse(raw: &[u8]) -> Option<Self> {
++        if raw.len() < 9 || raw[..3] != [0, 0, 1] {
++            return None;
++        }
++        let start = 9 + raw[8] as usize;
++        let declared = u16::from_be_bytes([raw[4], raw[5]]) as usize;
++        let end = match declared {
++            0 => raw.len(),
++            n => (6 + n).min(raw.len()),
++        };
++        let pts = (raw[7] & 0x80 != 0)
++            .then(|| clock(raw.get(9..14)?))
++            .flatten();
++        let dts = (raw[7] & 0x40 != 0)
++            .then(|| clock(raw.get(14..19)?))
++            .flatten();
++        Some(Self {
++            pts,
++            dts: dts.or(pts),
++            data: raw.get(start..end)?.to_vec(),
++        })
++    }
++}
++
++fn clock(b: &[u8]) -> Option<i64> {
++    let [a, b, c, d, e] = *<&[u8; 5]>::try_from(b).ok()?;
++    Some(
++        (a as i64 >> 1 & 7) << 30
++            | (b as i64) << 22
++            | (c as i64 >> 1) << 15
++            | (d as i64) << 7
++            | e as i64 >> 1,
++    )
++}
++
++/// PES packets starting in `ts`; the last one is completed from the start of `next`.
++fn pes_list(ts: &[u8], next: Option<&[u8]>, pid: u16) -> Vec<Pes> {
++    let mut raw: Vec<Vec<u8>> = Vec::new();
++    for p in pid_packets(ts, pid) {
++        let Some(body) = payload(p) else { continue };
++        if starts_unit(p) {
++            raw.push(body.to_vec());
++        } else if let Some(open) = raw.last_mut() {
++            open.extend_from_slice(body);
++        }
++    }
++    if let (Some(open), Some(next)) = (raw.last_mut(), next) {
++        for p in pid_packets(next, pid).take_while(|p| !starts_unit(p)) {
++            open.extend_from_slice(payload(p).unwrap_or_default());
++        }
++    }
++    raw.iter().filter_map(|r| Pes::parse(r)).collect()
++}
++
++// ---- H.264 ----
++
++struct Sample {
++    size: u32,
++    duration: u32,
++    sync: bool,
++    /// Presentation minus decode time.
++    offset: i32,
++}
++
++struct Video {
++    sps: Vec<u8>,
++    pps: Vec<Vec<u8>>,
++    info: SpsInfo,
++    start: u64,
++    samples: Vec<Sample>,
++    data: Vec<u8>,
++}
++
++/// NAL units of an Annex B buffer, without start codes and trailing zero bytes.
++fn nals(data: &[u8]) -> Vec<&[u8]> {
++    let mut out = Vec::new();
++    let mut start = None;
++    let mut at = 0;
++    while at + 3 <= data.len() {
++        if data[at + 2] > 1 {
++            at += 3;
++        } else if data[at..at + 3] == [0, 0, 1] {
++            if let Some(start) = start {
++                out.push(&data[start..at]);
++            }
++            start = Some(at + 3);
++            at += 3;
++        } else {
++            at += 1;
++        }
++    }
++    if let Some(start) = start {
++        out.push(&data[start..]);
++    }
++    out.iter_mut().for_each(|nal| {
++        let len = nal.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
++        *nal = &nal[..len];
++    });
++    out.retain(|nal| !nal.is_empty());
++    out
++}
++
++impl Video {
++    fn build(pes: &[Pes], base: i64, next_dts: Option<i64>) -> Option<Self> {
++        let mut sps: Option<Vec<u8>> = None;
++        let mut pps: Vec<Vec<u8>> = Vec::new();
++        let mut data = Vec::with_capacity(pes.iter().map(|p| p.data.len() + 64).sum());
++        let mut times = Vec::new();
++        let mut samples: Vec<Sample> = Vec::new();
++        let mut info: Option<SpsInfo> = None;
++        let mut unpaired: Option<Field> = None;
++        for p in pes {
++            let before = data.len();
++            let (mut keyframe, mut has_sps) = (false, false);
++            let mut slice = None;
++            for nal in nals(&p.data) {
++                match nal[0] & 0x1f {
++                    7 => {
++                        has_sps = true;
++                        if sps.is_none() {
++                            info = SpsInfo::parse(nal);
++                            sps = Some(nal.to_vec());
++                        }
++                        continue;
++                    }
++                    8 => {
++                        if !pps.iter().any(|known| known == nal) {
++                            pps.push(nal.to_vec());
++                        }
++                        continue;
++                    }
++                    9 | 12 => continue, // access unit delimiter, filler
++                    1 | 5 => {
++                        keyframe |= nal[0] & 0x1f == 5;
++                        slice.get_or_insert(nal);
++                    }
++                    _ => {}
++                }
++                data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
++                data.extend_from_slice(nal);
++            }
++            let size = (data.len() - before) as u32;
++            let field = slice.and_then(|slice| Field::parse(slice, info.as_ref()?));
++            if let (Some(first), Some(second), Some(last)) = (unpaired, field, samples.last_mut()) {
++                if first.frame == second.frame && first.bottom != second.bottom {
++                    last.size += size;
++                    unpaired = None;
++                    continue;
++                }
++            }
++            if slice.is_some() {
++                unpaired = field;
++            }
++            match (p.pts, p.dts) {
++                (Some(pts), Some(dts)) if size > 0 => {
++                    let dts = unwrap_clock(dts, base);
++                    times.push(dts);
++                    samples.push(Sample {
++                        size,
++                        duration: 0,
++                        // The packager cuts at access points, which repeat the parameter sets.
++                        sync: keyframe || (samples.is_empty() && has_sps),
++                        offset: (unwrap_clock(pts, base) - dts) as i32,
++                    });
++                }
++                // An untimed PES continues the previous picture.
++                _ => match samples.last_mut() {
++                    Some(last) => last.size += size,
++                    None => data.truncate(before),
++                },
++            }
++        }
++        let fallback = times
++            .windows(2)
++            .map(|w| w[1] - w[0])
++            .find(|d| *d > 0)
++            .unwrap_or(3600);
++        for (i, sample) in samples.iter_mut().enumerate() {
++            let end = times.get(i + 1).copied().or(next_dts);
++            sample.duration = end
++                .map(|end| end - times[i])
++                // Up to 10 s: longer is a timeline jump, not a frame.
++                .filter(|d| (1..=10 * VIDEO_TIMESCALE as i64).contains(d))
++                .unwrap_or(fallback) as u32;
++        }
++        Some(Self {
++            info: info?,
++            sps: sps?,
++            pps: (!pps.is_empty()).then_some(pps)?,
++            start: u64::try_from(*times.first()?).ok()?,
++            samples,
++            data,
++        })
++    }
++}
++
++#[derive(Debug, PartialEq, Eq)]
++struct SpsInfo {
++    width: u16,
++    height: u16,
++    chroma_format: u8,
++    depth_luma: u8,
++    depth_chroma: u8,
++    /// Sample aspect ratio.
++    aspect: (u32, u32),
++    interlaced: bool,
++    frame_num_bits: u32,
++    separate_planes: bool,
++}
++
++/// A picture that holds one field of a frame.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Field {
++    frame: u32,
++    bottom: bool,
++}
++
++impl Field {
++    fn parse(slice: &[u8], sps: &SpsInfo) -> Option<Self> {
++        if !sps.interlaced {
++            return None;
++        }
++        // The fields read here end within 20 bytes.
++        let raw = unescape(&slice[..slice.len().min(32)]);
++        let mut r = Bits { data: &raw, at: 8 };
++        for _ in 0..3 {
++            r.ue()?; // first macroblock, slice type, PPS
++        }
++        if sps.separate_planes {
++            r.bits(2)?;
++        }
++        let frame = r.bits(sps.frame_num_bits)?;
++        (r.bit()? == 1).then_some(())?;
++        Some(Self {
++            frame,
++            bottom: r.bit()? == 1,
++        })
++    }
++}
++
++/// Drop emulation-prevention bytes.
++fn unescape(nal: &[u8]) -> Vec<u8> {
++    let mut raw = Vec::with_capacity(nal.len());
++    let mut zeros = 0;
++    for &b in nal {
++        if zeros >= 2 && b == 3 {
++            zeros = 0;
++            continue;
++        }
++        zeros = if b == 0 { zeros + 1 } else { 0 };
++        raw.push(b);
++    }
++    raw
++}
++
++struct Bits<'a> {
++    data: &'a [u8],
++    at: usize,
++}
++
++impl Bits<'_> {
++    fn bit(&mut self) -> Option<u32> {
++        let bit = self.data.get(self.at / 8)? >> (7 - self.at % 8) & 1;
++        self.at += 1;
++        Some(bit as u32)
++    }
++    fn bits(&mut self, n: u32) -> Option<u32> {
++        (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
++    }
++    fn ue(&mut self) -> Option<u32> {
++        let mut zeros = 0;
++        while self.bit()? == 0 {
++            zeros += 1;
++            if zeros > 31 {
++                return None;
++            }
++        }
++        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
++    }
++    fn se(&mut self) -> Option<i32> {
++        let v = self.ue()? as i64;
++        Some(if v & 1 == 1 { (v + 1) / 2 } else { -v / 2 } as i32)
++    }
++}
++
++impl SpsInfo {
++    fn parse(sps: &[u8]) -> Option<Self> {
++        let raw = unescape(sps);
++        let mut r = Bits { data: &raw, at: 8 };
++        let profile = r.bits(8)?;
++        r.bits(16)?;
++        r.ue()?;
++        let (mut chroma, mut luma_depth, mut chroma_depth, mut separate) = (1, 0, 0, 0);
++        if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
++            chroma = r.ue()?;
++            if chroma == 3 {
++                separate = r.bit()?;
++            }
++            luma_depth = r.ue()?;
++            chroma_depth = r.ue()?;
++            r.bit()?;
++            if r.bit()? == 1 {
++                for list in 0..if chroma == 3 { 12 } else { 8 } {
++                    if r.bit()? == 1 {
++                        let (mut last, mut next) = (8i32, 8i32);
++                        for _ in 0..if list < 6 { 16 } else { 64 } {
++                            if next != 0 {
++                                next = (last + r.se()?).rem_euclid(256);
++                            }
++                            last = if next == 0 { last } else { next };
++                        }
++                    }
++                }
++            }
++        }
++        let frame_num_bits = r.ue()?.checked_add(4).filter(|bits| *bits <= 16)?;
++        match r.ue()? {
++            0 => {
++                r.ue()?;
++            }
++            1 => {
++                r.bit()?;
++                r.se()?;
++                r.se()?;
++                for _ in 0..r.ue()?.min(255) {
++                    r.se()?;
++                }
++            }
++            _ => {}
++        }
++        r.ue()?;
++        r.bit()?;
++        let width = r.ue()?.checked_add(1)?.checked_mul(16)?;
++        let map_units = r.ue()?.checked_add(1)?;
++        let frame_only = r.bit()?;
++        let height = map_units.checked_mul(16 * (2 - frame_only))?;
++        if frame_only == 0 {
++            r.bit()?;
++        }
++        r.bit()?;
++        let (mut crop_x, mut crop_y) = (0, 0);
++        if r.bit()? == 1 {
++            let subsampled = separate == 0;
++            let unit_x = if subsampled && matches!(chroma, 1 | 2) {
++                2
++            } else {
++                1
++            };
++            let unit_y = if subsampled && chroma == 1 { 2 } else { 1 } * (2 - frame_only);
++            crop_x = r.ue()?.checked_add(r.ue()?)?.checked_mul(unit_x)?;
++            crop_y = r.ue()?.checked_add(r.ue()?)?.checked_mul(unit_y)?;
++        }
++        const ASPECTS: [(u32, u32); 17] = [
++            (1, 1),
++            (1, 1),
++            (12, 11),
++            (10, 11),
++            (16, 11),
++            (40, 33),
++            (24, 11),
++            (20, 11),
++            (32, 11),
++            (80, 33),
++            (18, 11),
++            (15, 11),
++            (64, 33),
++            (160, 99),
++            (4, 3),
++            (3, 2),
++            (2, 1),
++        ];
++        let mut aspect = (1, 1);
++        if r.bit() == Some(1) && r.bit() == Some(1) {
++            aspect = match r.bits(8)? {
++                255 => (r.bits(16)?, r.bits(16)?),
++                idc => *ASPECTS.get(idc as usize).unwrap_or(&(1, 1)),
++            };
++            if aspect.0 == 0 || aspect.1 == 0 {
++                aspect = (1, 1);
++            }
++        }
++        Some(Self {
++            width: u16::try_from(width.checked_sub(crop_x)?).ok()?,
++            height: u16::try_from(height.checked_sub(crop_y)?).ok()?,
++            chroma_format: chroma as u8 & 3,
++            depth_luma: luma_depth as u8 & 7,
++            depth_chroma: chroma_depth as u8 & 7,
++            aspect,
++            interlaced: frame_only == 0,
++            frame_num_bits,
++            separate_planes: separate == 1,
++        })
++    }
++}
++
++// ---- Audio ----
++
++struct AudioFrame {
++    /// Sample-entry box: codec, channels, rate and decoder configuration.
++    entry: Vec<u8>,
++    /// Bytes at the start that are not part of the MP4 sample (the ADTS header).
++    header: usize,
++    len: usize,
++    rate: u32,
++    samples: u32,
++}
++
++struct Audio {
++    entry: Vec<u8>,
++    rate: u32,
++    start: u64,
++    samples: Vec<Sample>,
++    data: Vec<u8>,
++}
++
++impl Audio {
++    fn build(ts: &[u8], next: Option<&[u8]>, pid: u16, kind: AudioKind, base: i64) -> Option<Self> {
++        let mut bytes = Vec::new();
++        let mut marks = Vec::new(); // (byte offset, PTS) of each PES
++        for p in pes_list(ts, next, pid) {
++            if let Some(pts) = p.pts {
++                marks.push((bytes.len(), unwrap_clock(pts, base)));
++            }
++            bytes.extend_from_slice(&p.data);
++        }
++        // Frames that start before `end` are ours, even if they finish in the next segment.
++        let end = bytes.len();
++        for p in next
++            .map(|n| pes_list(n, None, pid))
++            .unwrap_or_default()
++            .iter()
++            .take(2)
++        {
++            bytes.extend_from_slice(&p.data);
++        }
++
++        let mut out: Option<Self> = None;
++        let mut starts: Vec<i64> = Vec::new();
++        let (mut at, mut mark, mut locked, mut samples_per_frame) = (0, 0, false, 0);
++        while at < end {
++            let Some(frame) = parse_frame(kind, &bytes[at..]) else {
++                (at, locked) = (at + 1, false);
++                continue;
++            };
++            let after = at + frame.len;
++            // After a loss, trust a header only if another one follows it.
++            if !locked && after + 8 <= bytes.len() && parse_frame(kind, &bytes[after..]).is_none() {
++                at += 1;
++                continue;
++            }
++            let Some(body) = bytes.get(at + frame.header..after) else {
++                break;
++            };
++            locked = true;
++            let predicted = starts.last().map(|t| t + samples_per_frame as i64);
++            // A PES timestamp belongs to the first frame that starts in it.
++            let mut stamped = None;
++            while mark < marks.len() && marks[mark].0 <= at {
++                stamped = Some(marks[mark].1 * frame.rate as i64 / VIDEO_TIMESCALE as i64);
++                mark += 1;
++            }
++            let start = match (predicted, stamped) {
++                // Ignore clock rounding (10 ms); follow real gaps.
++                (Some(p), Some(s)) if (s - p).abs() <= frame.rate as i64 / 100 => p,
++                (Some(p), Some(s)) if s > p => s,
++                (Some(p), _) => p,
++                (None, Some(s)) => s,
++                (None, None) => {
++                    at = after;
++                    continue;
++                }
++            };
++            let track = out.get_or_insert_with(|| Self {
++                entry: frame.entry.clone(),
++                rate: frame.rate,
++                start: 0,
++                samples: Vec::new(),
++                data: Vec::with_capacity(end),
++            });
++            if track.entry != frame.entry {
++                break; // ponytail: a mid-segment format change takes effect at the next cut
++            }
++            samples_per_frame = frame.samples;
++            starts.push(start);
++            track.data.extend_from_slice(body);
++            track.samples.push(Sample {
++                size: body.len() as u32,
++                duration: frame.samples,
++                sync: true,
++                offset: 0,
++            });
++            at = after;
++        }
++        let mut track = out?;
++        for (i, pair) in starts.windows(2).enumerate() {
++            track.samples[i].duration = u32::try_from(pair[1] - pair[0]).ok()?;
++        }
++        track.start = u64::try_from(starts[0]).ok()?;
++        Some(track)
++    }
++}
++
++fn parse_frame(kind: AudioKind, b: &[u8]) -> Option<AudioFrame> {
++    match kind {
++        AudioKind::Aac => adts_frame(b),
++        AudioKind::Dolby => dolby_frame(b),
++    }
++}
++
++fn adts_frame(b: &[u8]) -> Option<AudioFrame> {
++    const RATES: [u32; 13] = [
++        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
++    ];
++    let h = b.get(..7)?;
++    if h[0] != 0xff || h[1] & 0xf6 != 0xf0 || h[6] & 3 != 0 {
++        return None;
++    }
++    let object = (h[2] >> 6) + 1;
++    let index = h[2] >> 2 & 15;
++    let channels = (h[2] & 1) << 2 | h[3] >> 6;
++    let len = (h[3] as usize & 3) << 11 | (h[4] as usize) << 3 | h[5] as usize >> 5;
++    let rate = *RATES.get(index as usize)?;
++    let header = if h[1] & 1 == 1 { 7 } else { 9 };
++    if channels == 0 || len <= header {
++        return None;
++    }
++    let config = [object << 3 | index >> 1, index << 7 | channels << 3];
++    let count = if channels == 7 { 8 } else { channels as u16 };
++    Some(AudioFrame {
++        entry: audio_entry(b"mp4a", count, rate, &esds(0x40, &config)),
++        header,
++        len,
++        rate,
++        samples: 1024,
++    })
++}
++
++fn dolby_frame(b: &[u8]) -> Option<AudioFrame> {
++    const RATES: [u32; 3] = [48000, 44100, 32000];
++    const CHANNELS: [u16; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
++    let h = b.get(..8)?;
++    if h[..2] != [0x0b, 0x77] {
++        return None;
++    }
++    let mut r = Bits { data: h, at: 40 };
++    let bsid = r.bits(5)?;
++    if bsid <= 10 {
++        const KBPS: [usize; 19] = [
++            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
++        ];
++        let (fscod, code) = (h[4] >> 6, h[4] as usize & 63);
++        let rate = *RATES.get(fscod as usize)?;
++        let kbps = *KBPS.get(code / 2)?;
++        let len = match fscod {
++            0 => kbps * 4,
++            1 => (kbps * 320 / 147 + (code & 1)) * 2,
++            _ => kbps * 6,
++        };
++        let bsmod = r.bits(3)?;
++        let acmod = r.bits(3)?;
++        if acmod & 1 == 1 && acmod != 1 {
++            r.bits(2)?;
++        }
++        if acmod & 4 != 0 {
++            r.bits(2)?;
++        }
++        if acmod == 2 {
++            r.bits(2)?;
++        }
++        let lfe = r.bit()?;
++        let config = (fscod as u32) << 22
++            | bsid << 17
++            | bsmod << 14
++            | acmod << 11
++            | lfe << 10
++            | (code as u32 / 2) << 5;
++        let dac3 = mp4_box(b"dac3", &config.to_be_bytes()[1..]);
++        Some(AudioFrame {
++            entry: audio_entry(b"ac-3", CHANNELS[acmod as usize] + lfe as u16, rate, &dac3),
++            header: 0,
++            len,
++            rate,
++            samples: 1536,
++        })
++    } else if bsid <= 16 {
++        // One independent substream; dependent ones (7.1) are left out of scope.
++        let mut r = Bits { data: h, at: 16 };
++        if r.bits(2)? == 1 || r.bits(3)? != 0 {
++            return None;
++        }
++        let len = (r.bits(11)? as usize + 1) * 2;
++        let fscod = r.bits(2)?;
++        let rate = *RATES.get(fscod as usize)?;
++        let samples = [256, 512, 768, 1536][r.bits(2)? as usize];
++        let (acmod, lfe) = (r.bits(3)?, r.bit()?);
++        let kbps = (len as u64 * 8 * rate as u64 / samples as u64 / 1000) as u32;
++        let head = ((kbps & 0x1fff) << 3) as u16;
++        let sub = fscod << 22 | bsid << 17 | acmod << 9 | lfe << 8;
++        let mut config = head.to_be_bytes().to_vec();
++        config.extend_from_slice(&sub.to_be_bytes()[1..]);
++        let dec3 = mp4_box(b"dec3", &config);
++        Some(AudioFrame {
++            entry: audio_entry(b"ec-3", CHANNELS[acmod as usize] + lfe as u16, rate, &dec3),
++            header: 0,
++            len,
++            rate,
++            samples,
++        })
++    } else {
++        None
++    }
++}
++
++// ---- MP4 boxes ----
++
++fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(8 + body.len());
++    out.extend_from_slice(&(8 + body.len() as u32).to_be_bytes());
++    out.extend_from_slice(kind);
++    out.extend_from_slice(body);
++    out
++}
++
++fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
++    let mut all = (flags | (version as u32) << 24).to_be_bytes().to_vec();
++    all.extend_from_slice(body);
++    mp4_box(kind, &all)
++}
++
++/// Concatenate big-endian 32-bit words.
++fn words(values: &[u32]) -> Vec<u8> {
++    values.iter().flat_map(|v| v.to_be_bytes()).collect()
++}
++
++const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
++
++fn audio_entry(kind: &[u8; 4], channels: u16, rate: u32, config: &[u8]) -> Vec<u8> {
++    let mut b = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
++    b.extend_from_slice(&channels.to_be_bytes());
++    b.extend_from_slice(&[0, 16, 0, 0, 0, 0]);
++    b.extend_from_slice(&(rate.min(0xffff) << 16).to_be_bytes());
++    b.extend_from_slice(config);
++    mp4_box(kind, &b)
++}
++
++fn esds(object: u8, config: &[u8]) -> Vec<u8> {
++    let mut decoder = vec![object, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++    if !config.is_empty() {
++        decoder.extend_from_slice(&[5, config.len() as u8]);
++        decoder.extend_from_slice(config);
++    }
++    let mut es = vec![0, 1, 0, 4, decoder.len() as u8];
++    es.extend_from_slice(&decoder);
++    es.extend_from_slice(&[6, 1, 2]);
++    let mut b = vec![3, es.len() as u8];
++    b.extend_from_slice(&es);
++    full_box(b"esds", 0, 0, &b)
++}
++
++fn video_entry(v: &Video) -> Vec<u8> {
++    let mut avcc = vec![1, v.sps[1], v.sps[2], v.sps[3], 0xff, 0xe1];
++    avcc.extend_from_slice(&(v.sps.len() as u16).to_be_bytes());
++    avcc.extend_from_slice(&v.sps);
++    avcc.push(v.pps.len() as u8);
++    for pps in &v.pps {
++        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
++        avcc.extend_from_slice(pps);
++    }
++    if !matches!(v.sps[1], 66 | 77 | 88) {
++        avcc.extend_from_slice(&[
++            0xfc | v.info.chroma_format,
++            0xf8 | v.info.depth_luma,
++            0xf8 | v.info.depth_chroma,
++            0,
++        ]);
++    }
++    let mut b = vec![0u8; 24];
++    b[7] = 1;
++    b.extend_from_slice(&v.info.width.to_be_bytes());
++    b.extend_from_slice(&v.info.height.to_be_bytes());
++    b.extend_from_slice(&words(&[0x48_0000, 0x48_0000, 0]));
++    b.extend_from_slice(&[0, 1]);
++    b.extend_from_slice(&[0; 32]);
++    b.extend_from_slice(&[0, 0x18, 0xff, 0xff]);
++    b.extend_from_slice(&mp4_box(b"avcC", &avcc));
++    b.extend_from_slice(&mp4_box(
++        b"pasp",
++        &words(&[v.info.aspect.0, v.info.aspect.1]),
++    ));
++    mp4_box(b"avc1", &b)
++}
++
++fn track(id: u32, timescale: u32, video: Option<&SpsInfo>, entry: &[u8]) -> Vec<u8> {
++    let (w, h) = video.map_or((0, 0), |i| {
++        let shown = i.width as u64 * i.aspect.0 as u64 / i.aspect.1 as u64;
++        ((shown as u32) << 16, (i.height as u32) << 16)
++    });
++    let mut tkhd = words(&[0, 0, id, 0, 0, 0, 0, 0]);
++    tkhd.extend_from_slice(&if video.is_some() {
++        [0; 4]
++    } else {
++        [1, 0, 0, 0]
++    });
++    tkhd.extend_from_slice(&words(&MATRIX));
++    tkhd.extend_from_slice(&words(&[w, h]));
++
++    let mut mdhd = words(&[0, 0, timescale, 0]);
++    mdhd.extend_from_slice(&[0x55, 0xc4, 0, 0]);
++    let (handler, header) = match video {
++        Some(_) => (b"vide", full_box(b"vmhd", 0, 1, &[0; 8])),
++        None => (b"soun", full_box(b"smhd", 0, 0, &[0; 4])),
++    };
++    let mut hdlr = vec![0; 4];
++    hdlr.extend_from_slice(handler);
++    hdlr.extend_from_slice(&[0; 13]);
++
++    let mut dref = words(&[1]);
++    dref.extend_from_slice(&full_box(b"url ", 0, 1, &[]));
++    let mut stsd = words(&[1]);
++    stsd.extend_from_slice(entry);
++    let stbl = [
++        full_box(b"stsd", 0, 0, &stsd),
++        full_box(b"stts", 0, 0, &[0; 4]),
++        full_box(b"stsc", 0, 0, &[0; 4]),
++        full_box(b"stsz", 0, 0, &[0; 8]),
++        full_box(b"stco", 0, 0, &[0; 4]),
++    ]
++    .concat();
++    let minf = [
++        header,
++        mp4_box(b"dinf", &full_box(b"dref", 0, 0, &dref)),
++        mp4_box(b"stbl", &stbl),
++    ]
++    .concat();
++    let mdia = [
++        full_box(b"mdhd", 0, 0, &mdhd),
++        full_box(b"hdlr", 0, 0, &hdlr),
++        mp4_box(b"minf", &minf),
++    ]
++    .concat();
++    let trak = [full_box(b"tkhd", 0, 3, &tkhd), mp4_box(b"mdia", &mdia)].concat();
++    mp4_box(b"trak", &trak)
++}
++
++fn init_segment(video: &Video, audio: Option<&Audio>) -> Vec<u8> {
++    let mut mvhd = words(&[0, 0, 1000, 0, 0x10000]);
++    mvhd.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
++    mvhd.extend_from_slice(&words(&MATRIX));
++    mvhd.extend_from_slice(&words(&[0, 0, 0, 0, 0, 0, 3]));
++    let mut moov = full_box(b"mvhd", 0, 0, &mvhd);
++    let trex = |id| full_box(b"trex", 0, 0, &words(&[id, 1, 0, 0, 0]));
++    let mut mvex = trex(1);
++    moov.extend(track(
++        1,
++        VIDEO_TIMESCALE,
++        Some(&video.info),
++        &video_entry(video),
++    ));
++    if let Some(a) = audio {
++        moov.extend(track(2, a.rate, None, &a.entry));
++        mvex.extend(trex(2));
++    }
++    moov.extend(mp4_box(b"mvex", &mvex));
++    let mut out = mp4_box(b"ftyp", b"iso6\0\0\0\x01iso6mp41");
++    out.extend(mp4_box(b"moov", &moov));
++    out
++}
++
++fn fragment(id: u32, start: u64, samples: &[Sample], data_offset: u32) -> Vec<u8> {
++    // Per-sample duration, size, flags and composition offset, plus the data offset.
++    let mut trun = words(&[samples.len() as u32, data_offset]);
++    trun.reserve(samples.len() * 16);
++    for s in samples {
++        let flags = if s.sync { 0x0200_0000 } else { 0x0101_0000 };
++        trun.extend_from_slice(&words(&[s.duration, s.size, flags, s.offset as u32]));
++    }
++    let traf = [
++        full_box(b"tfhd", 0, 0x02_0000, &words(&[id])),
++        full_box(b"tfdt", 1, 0, &start.to_be_bytes()),
++        full_box(b"trun", 1, 0xf01, &trun),
++    ]
++    .concat();
++    mp4_box(b"traf", &traf)
++}
++
++fn media_segment(video: &Video, audio: Option<&Audio>, sequence: u32) -> Vec<u8> {
++    let build = |video_at: u32| {
++        let mut moof = full_box(b"mfhd", 0, 0, &words(&[sequence]));
++        moof.extend(fragment(1, video.start, &video.samples, video_at));
++        if let Some(a) = audio {
++            let audio_at = video_at + video.data.len() as u32;
++            moof.extend(fragment(2, a.start, &a.samples, audio_at));
++        }
++        mp4_box(b"moof", &moof)
++    };
++    // Offsets are fixed-width, so the first pass gives the final size.
++    let mut out = build(build(0).len() as u32 + 8);
++    let audio_data = audio.map_or(&[][..], |a| &a.data);
++    let size = 8 + video.data.len() + audio_data.len();
++    out.reserve(size);
++    out.extend_from_slice(&(size as u32).to_be_bytes());
++    out.extend_from_slice(b"mdat");
++    out.extend_from_slice(&video.data);
++    out.extend_from_slice(audio_data);
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::test_stream::{pat, psi, PMT_PID, VIDEO_PID};
++
++    const AUDIO_PID: u16 = 0x101;
++    /// Interlaced High-profile headers as x264 and a hardware broadcast encoder write them.
++    const SPS: &str = "674d4028eca03c0227ef011000000300100000030321f162d960";
++    const PROGRESSIVE_SPS: &str = "6764001facd9405005bb011000000300100000030320f1831960";
++    const BROADCAST_SPS: &str = "67640028ac34a501e0111f780a10101014000003000400000300ca50";
++
++    fn hex(s: &str) -> Vec<u8> {
++        (0..s.len())
++            .step_by(2)
++            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
++            .collect()
++    }
++
++    fn pes(stream: u8, pts: i64, data: &[u8]) -> Vec<u8> {
++        let mut out = vec![0, 0, 1, stream, 0, 0, 0x80, 0x80, 5];
++        out.extend_from_slice(&[
++            0x21 | (pts >> 29) as u8 & 0x0e,
++            (pts >> 22) as u8,
++            (pts >> 14) as u8 | 1,
++            (pts >> 7) as u8,
++            (pts << 1) as u8 | 1,
++        ]);
++        out.extend_from_slice(data);
++        out
++    }
++
++    fn packetize(pid: u16, pes: &[u8]) -> Vec<[u8; TS_PACKET_LEN]> {
++        let chunks = pes.chunks(184).enumerate();
++        chunks
++            .map(|(i, chunk)| {
++                let mut p = [0xff; TS_PACKET_LEN];
++                let start = if i == 0 { 0x40 } else { 0 };
++                p[..4].copy_from_slice(&[0x47, start | (pid >> 8) as u8, pid as u8, 0x10]);
++                let pad = 184 - chunk.len();
++                if pad > 0 {
++                    p[3] = 0x30;
++                    p[4] = pad as u8 - 1;
++                    if pad > 1 {
++                        p[5] = 0;
++                    }
++                }
++                p[4 + pad..].copy_from_slice(chunk);
++                p
++            })
++            .collect()
++    }
++
++    fn adts(fill: u8) -> Vec<u8> {
++        // 48 kHz stereo AAC-LC, 300 bytes with the header.
++        let mut frame = vec![
++            0xff,
++            0xf1,
++            0x4c,
++            0x80,
++            (300 >> 3) as u8,
++            (300 << 5) as u8 | 0x1f,
++            0xfc,
++        ];
++        frame.resize(300, fill);
++        frame
++    }
++
++    fn keyframe() -> Vec<u8> {
++        [
++            &[0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1][..],
++            &hex(SPS),
++            &[0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80],
++            &[
++                0, 0, 1, 0x06, 6, 1, 0xc4, 0x80, 0, 0, 1, 0x61, 0x88, 1, 2, 3, 4,
++            ],
++        ]
++        .concat()
++    }
++
++    /// Two segments whose cut falls inside an audio PES and inside an audio frame.
++    fn segments() -> (Vec<u8>, Vec<u8>) {
++        segments_at(900_000)
++    }
++
++    fn segments_at(base: i64) -> (Vec<u8>, Vec<u8>) {
++        let pmt = vec![
++            2, 0, 0, 0, 1, 0xc1, 0, 0, 0xe1, 0, 0xf0, 0, // header, PCR PID, no program info
++            0x1b, 0xe1, 0, 0xf0, 0, 0x0f, 0xe1, 1, 0xf0, 0,
++        ];
++        let tables = [pat(), psi(PMT_PID, pmt)].concat();
++        let audio: Vec<u8> = (1..=6).flat_map(adts).collect();
++        // Frames 1-3 and 4-6, but the second PES starts inside frame 3.
++        let first = packetize(AUDIO_PID, &pes(0xc0, base, &audio[..700]));
++        let second = packetize(AUDIO_PID, &pes(0xc0, base + 3 * 1920, &audio[700..]));
++        let mut a = tables.clone();
++        a.extend(packetize(VIDEO_PID, &pes(0xe0, base, &keyframe())).concat());
++        a.extend(first[..2].concat());
++        let mut b = tables;
++        b.extend(packetize(VIDEO_PID, &pes(0xe0, base + 3600, &keyframe())).concat());
++        b.extend(first[2..].concat());
++        b.extend(second.concat());
++        (a, b)
++    }
++
++    #[test]
++    fn reads_interlaced_dimensions() {
++        for sps in [SPS, BROADCAST_SPS] {
++            let info = SpsInfo::parse(&hex(sps)).unwrap();
++            assert_eq!((info.width, info.height, info.aspect), (1920, 1080, (1, 1)));
++            assert!(info.interlaced);
++        }
++        let info = SpsInfo::parse(&hex(PROGRESSIVE_SPS)).unwrap();
++        assert_eq!(
++            (info.width, info.height, info.interlaced),
++            (1280, 720, false)
++        );
++    }
++
++    #[test]
++    fn both_fields_of_a_frame_share_a_sample() {
++        let sps = hex(BROADCAST_SPS);
++        let bits = SpsInfo::parse(&sps).unwrap().frame_num_bits;
++        // One slice: first macroblock 0, type 7, PPS 0, frame number, field flag, parity.
++        let slice = |frame: u32, field: Option<bool>| {
++            let tail = field.map_or("0".into(), |bottom| format!("1{}", bottom as u8));
++            let mut s = format!("100010001{frame:0width$b}{tail}1", width = bits as usize);
++            s.push_str(&"1".repeat(64 - s.len()));
++            let body = u64::from_str_radix(&s, 2).unwrap().to_be_bytes();
++            [&[0, 0, 1, 0x61][..], &body].concat()
++        };
++        let head = [&[0, 0, 1][..], &sps, &[0, 0, 1, 0x68, 0xee, 0x3c, 0x80]].concat();
++        let samples = |pictures: &[(u32, Option<bool>)]| {
++            let pes: Vec<Pes> = pictures
++                .iter()
++                .enumerate()
++                .map(|(i, &(frame, field))| Pes {
++                    pts: Some(1800 * i as i64),
++                    dts: Some(1800 * i as i64),
++                    data: [&head[..], &slice(frame, field)].concat(),
++                })
++                .collect();
++            let next = 1800 * pictures.len() as i64;
++            let video = Video::build(&pes, 0, Some(next)).unwrap();
++            let durations: Vec<u32> = video.samples.iter().map(|s| s.duration).collect();
++            let size: u32 = video.samples.iter().map(|s| s.size).sum();
++            assert_eq!(size as usize, video.data.len());
++            durations
++        };
++        let (top, bottom) = (Some(false), Some(true));
++        assert_eq!(
++            samples(&[(1, top), (1, bottom), (1, top), (1, bottom)]),
++            [3600, 3600]
++        );
++        assert_eq!(samples(&[(1, None), (1, None)]), [1800, 1800]);
++        // A lost field leaves its partner alone.
++        assert_eq!(samples(&[(1, top), (2, top), (2, bottom)]), [1800, 3600]);
++        assert_eq!(samples(&[(1, bottom), (2, top), (2, bottom)]), [1800, 3600]);
++    }
++
++    #[test]
++    fn audio_frames_across_a_cut_appear_exactly_once() {
++        let (a, b) = segments();
++        let program = Program::find(&a).unwrap();
++        assert_eq!(program.audio, Some((AUDIO_PID, AudioKind::Aac)));
++        let one = Audio::build(&a, Some(&b), AUDIO_PID, AudioKind::Aac, 900_000).unwrap();
++        let two = Audio::build(&b, None, AUDIO_PID, AudioKind::Aac, 900_000).unwrap();
++        let fills = |t: &Audio| t.data.chunks(293).map(|f| f[0]).collect::<Vec<_>>();
++        assert_eq!((fills(&one), fills(&two)), (vec![1, 2, 3], vec![4, 5, 6]));
++        // The second fragment starts where the first one ends.
++        let len: u64 = one.samples.iter().map(|s| s.duration as u64).sum();
++        assert_eq!((one.start, one.start + len), (480_000, two.start));
++    }
++
++    #[test]
++    fn segments_share_an_init_and_start_with_a_sync_sample() {
++        let (a, b) = segments();
++        let mut timeline = Timeline::default();
++        let one = remux(&a, Some(&b), 0, &mut timeline).unwrap();
++        let two = remux(&b, None, 1, &mut timeline).unwrap();
++        assert_eq!(one.init, two.init);
++        let video = Video::build(&pes_list(&a, None, VIDEO_PID), 900_000, Some(903_600)).unwrap();
++        assert!(video.samples[0].sync);
++        assert_eq!(video.samples[0].duration, 3600);
++        // Parameter sets and the delimiter move to the init segment.
++        assert_eq!(video.data[..5], [0, 0, 0, 5, 6]);
++        assert!(one.media.windows(4).any(|w| w == b"mdat"));
++    }
++
++    #[test]
++    fn clocks_unwrap_around_the_segment_start() {
++        assert_eq!(unwrap_clock(5, WRAP - 5), WRAP + 5);
++        assert_eq!(unwrap_clock(WRAP - 5, 5), -5);
++    }
++
++    /// Decode times of the tracks in a media segment.
++    fn starts(media: &[u8]) -> Vec<u64> {
++        let at = media.windows(4).enumerate().filter(|(_, w)| w == b"tfdt");
++        at.map(|(i, _)| u64::from_be_bytes(media[i + 8..i + 16].try_into().unwrap()))
++            .collect()
++    }
++
++    #[test]
++    fn time_runs_on_past_a_clock_wrap() {
++        let start = WRAP - 1800;
++        let (a, b) = segments_at(start);
++        let mut timeline = Timeline::default();
++        let one = remux(&a, Some(&b), 0, &mut timeline).unwrap();
++        let two = remux(&b, None, 1, &mut timeline).unwrap();
++        let audio = |clock: i64| (clock * 48_000 / 90_000) as u64;
++        assert_eq!(starts(&one.media), [start as u64, audio(start)]);
++        assert_eq!(starts(&two.media)[0], start as u64 + 3600);
++        assert!(starts(&two.media)[1].abs_diff(audio(start + 3 * 1920)) <= 1);
++        // A source that restarts just before the wrap is a new clock, not a negative time.
++        let mut early = Timeline { clock: Some(5) };
++        assert_eq!(
++            starts(&remux(&a, Some(&b), 0, &mut early).unwrap().media),
++            starts(&one.media)
++        );
++    }
++
++    #[test]
++    fn missing_sound_keeps_the_picture() {
++        let (a, b) = segments();
++        let mute = |ts: &[u8]| -> Vec<u8> {
++            let packets = ts.chunks(TS_PACKET_LEN);
++            packets
++                .filter(|p| ts_pid(p) != AUDIO_PID)
++                .flatten()
++                .copied()
++                .collect()
++        };
++        let sound = remux(&a, Some(&b), 0, &mut Timeline::default()).unwrap();
++        let quiet = remux(&mute(&a), None, 0, &mut Timeline::default()).unwrap();
++        let has_track = |made: &Fmp4| made.init.windows(4).any(|w| w == b"mp4a");
++        assert!(has_track(&sound) && !has_track(&quiet));
++        assert_eq!(starts(&quiet.media), starts(&sound.media)[..1]);
++        assert!(!quiet.audio_dropped);
++    }
++
++    #[test]
++    fn damaged_input_never_panics() {
++        let (a, b) = segments();
++        let mut state = 1u32;
++        for _ in 0..20_000 {
++            let mut bad = a.clone();
++            for _ in 0..4 {
++                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                let at = (state >> 8) as usize % bad.len();
++                bad[at] = state as u8;
++            }
++            let mut timeline = Timeline::default();
++            let _ = remux(&bad, Some(&b), 0, &mut timeline);
++            let _ = remux(&b, Some(&bad), 1, &mut timeline);
++        }
++    }
++}
+diff --git a/crates/ace-media/src/lib.rs b/crates/ace-media/src/lib.rs
+index 0e82d32..103fc67 100644
+--- a/crates/ace-media/src/lib.rs
++++ b/crates/ace-media/src/lib.rs
+@@ -10,6 +10,7 @@
+ //! segment windows, live playlists, and HTTP serving. Those policies are outside this crate.
+ 
+ pub mod audio;
++pub mod fmp4;
+ pub mod hls;
+ pub mod hls_input;
+ pub mod mpegts;
+diff --git a/crates/ace-media/src/mpegts.rs b/crates/ace-media/src/mpegts.rs
+index 4ec2d93..24d91fe 100644
+--- a/crates/ace-media/src/mpegts.rs
++++ b/crates/ace-media/src/mpegts.rs
+@@ -966,18 +966,55 @@ fn payload_has_irap(pkt: &[u8], codec: Option<VideoCodec>) -> bool {
+     if codec == VideoCodec::Mpeg2 {
+         return mpeg2_has_i_picture(elementary);
+     }
+-    elementary.windows(4).any(|w| {
++    elementary.windows(4).enumerate().any(|(at, w)| {
+         if w[0] != 0 || w[1] != 0 || w[2] != 1 {
+             return false;
+         }
+         match codec {
+             VideoCodec::Mpeg2 => false,
+-            VideoCodec::H264 => matches!(w[3] & 0x1F, 5),
++            VideoCodec::H264 => match w[3] & 0x1F {
++                5 => true,
++                6 => sei_has_immediate_recovery_point(&elementary[at + 4..]),
++                _ => false,
++            },
+             VideoCodec::Hevc => matches!((w[3] >> 1) & 0x3F, 16..=21),
+         }
+     })
+ }
+ 
++/// Whether an H.264 SEI NAL body carries a recovery point (payload type 6) with
++/// `recovery_frame_cnt == 0`, i.e. decoding can start at this picture. Broadcast encoders use
++/// it on open-GOP I-pictures instead of IDR, often without the random_access_indicator.
++/// Emulation-prevention bytes are not removed, so a message after one may be missed.
++fn sei_has_immediate_recovery_point(mut sei: &[u8]) -> bool {
++    fn take_value(data: &mut &[u8]) -> Option<usize> {
++        let mut value = 0;
++        loop {
++            let (&byte, rest) = data.split_first()?;
++            *data = rest;
++            value += byte as usize;
++            if byte != 0xff {
++                return Some(value);
++            }
++        }
++    }
++    // A next start code (or the trailing-bits byte) reads as a message header; stop there.
++    while !sei.starts_with(&[0, 0, 1]) && !sei.starts_with(&[0x80]) {
++        let (Some(kind), Some(size)) = (take_value(&mut sei), take_value(&mut sei)) else {
++            return false;
++        };
++        let Some(payload) = sei.get(..size) else {
++            return false;
++        };
++        if kind == 6 {
++            // recovery_frame_cnt is ue(v): a leading 1 bit encodes zero.
++            return payload.first().is_some_and(|byte| byte & 0x80 != 0);
++        }
++        sei = &sei[size..];
++    }
++    false
++}
++
+ /// Borrow elementary bytes after a complete packet-local video PES header, bounded by
+ /// the available packet payload and, when nonzero, the declared PES end.
+ /// Split PES headers deliberately remain false negatives: reporting access on their
+@@ -2441,6 +2478,22 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn h264_immediate_recovery_point_is_an_access_point() {
++        let access = |sei: &[u8]| {
++            // AUD, SEI, then a non-IDR slice; no random_access_indicator.
++            let mut pes = pes_nal(&[0x09, 0x10, 0, 0, 1]);
++            pes.extend_from_slice(sei);
++            pes.extend_from_slice(&[0, 0, 1, 0x61, 0x88]);
++            is_random_access_point(&ts(VIDEO_PID, true, false, &pes), Some(VideoCodec::H264))
++        };
++        assert!(access(&[0x06, 6, 1, 0xc4, 0x80]));
++        assert!(access(&[0x06, 0, 2, 1, 2, 6, 1, 0xc4, 0x80])); // after buffering period
++        assert!(!access(&[0x06, 6, 1, 0x44, 0x80])); // recovery_frame_cnt != 0
++        assert!(!access(&[0x06, 1, 1, 0xc4, 0x80])); // picture timing only
++        assert!(!access(&[0x06, 6, 200, 0xc4])); // truncated message
++    }
++
+     #[test]
+     fn gate_does_not_lock_on_a_non_keyframe_pes_start() {
+         let mut g = KeyframeGate::new();

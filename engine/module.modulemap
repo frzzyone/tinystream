@@ -1,0 +1,4 @@
+module TinyStreamEngine {
+    header "tinystream.h"
+    export *
+}

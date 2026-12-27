@@ -1,0 +1,4 @@
+.DS_Store
+/outpace/
+/app/*.xcodeproj/
+/app/icon-options/

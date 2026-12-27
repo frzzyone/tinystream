@@ -1,0 +1,16 @@
+[package]
+name = "tinystream-engine"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "tinystream"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ace-engine = { path = "../outpace/crates/ace-engine" }
+tokio = { version = "1", features = ["full"] }
+
+[workspace]

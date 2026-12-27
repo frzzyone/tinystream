@@ -1,0 +1,60 @@
+name: TinyStream
+options:
+  bundleIdPrefix: local.tinystream
+  deploymentTarget: { macOS: "15.0", iOS: "18.0" }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "9"
+targets:
+  TinyStream:
+    type: application
+    supportedDestinations: [macOS, iOS]
+    sources: [Sources, Assets.xcassets]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: TinyStream
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleURLTypes:
+          - CFBundleURLName: local.tinystream
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes: [acestream, magnet]
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+        UIBackgroundModes: [audio]
+        ITSAppUsesNonExemptEncryption: false
+        CADisableMinimumFrameDurationOnPhone: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad:
+          [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        LSApplicationCategoryType: public.app-category.video
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.tinystream
+        "PRODUCT_BUNDLE_IDENTIFIER[sdk=iphone*]": com.frzzy.tinystream
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        ARCHS: arm64
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/../engine
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../engine/lib/$(PLATFORM_NAME)
+        OTHER_LDFLAGS: [-ltinystream, -framework, Security, -framework, SystemConfiguration, -framework, CoreFoundation]
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "-"
+    preBuildScripts:
+      - name: Build engine
+        script: '"$SRCROOT/../engine/build.sh" "$PLATFORM_NAME"'
+        basedOnDependencyAnalysis: false
+        outputFiles: ["$(SRCROOT)/../engine/lib/$(PLATFORM_NAME)/libtinystream.a"]
+  TinyStreamTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests, Sources/StreamLink.swift]
+    settings: { base: { GENERATE_INFOPLIST_FILE: YES, "CODE_SIGN_IDENTITY[sdk=macosx*]": "-" } }
+schemes:
+  TinyStream:
+    build: { targets: { TinyStream: all } }
+    test: { targets: [TinyStreamTests] }
