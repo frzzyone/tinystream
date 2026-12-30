@@ -26,7 +26,7 @@ struct TinystreamApp: App {
                     Button("Keep Watching") {}.keyboardShortcut(.defaultAction)
                     Button("Stop", role: .cancel) { player.stop() }
                 } else {
-                    Button("Play") { player.start(question.link) }.keyboardShortcut(.defaultAction)
+                    Button("Play") { player.start(question.link, agreedToMobile: question.usesMobileData) }.keyboardShortcut(.defaultAction)
                     Button("Cancel", role: .cancel) {}
                 }
             } message: { question in

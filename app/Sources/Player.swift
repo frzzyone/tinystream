@@ -47,6 +47,7 @@ final class Player {
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var network: Task<Void, Never>?
+    @ObservationIgnored private var agreedToMobile = false // or was already asked, for this stream
     @ObservationIgnored private var paused = 0 // seconds
     @ObservationIgnored private var stalled = 0
     @ObservationIgnored private var played = 0
@@ -73,9 +74,14 @@ final class Player {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let engine = status.map { "Engine: \($0.phase), \($0.peers) viewers" } ?? "Engine: no active stream"
+        #if os(macOS)
+        let system = "macOS"
+        #else
+        let system = "iOS"
+        #endif
         return [
             "Tinystream \(version) build \(build)",
-            "System: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "System: \(system) \(ProcessInfo.processInfo.operatingSystemVersionString)",
             "Problem: \(message)",
             engine,
         ].joined(separator: "\n")
@@ -95,15 +101,16 @@ final class Player {
         }
     }
 
-    func start(_ link: StreamLink) {
+    func start(_ link: StreamLink, agreedToMobile: Bool = false) {
         if let old = self.link, old != link { stop() }
+        self.agreedToMobile = agreedToMobile
         reconnects = 0
         remember(link)
         connect(link)
         watchNetwork(link)
     }
 
-    /// True on a mobile connection or a phone’s hotspot.
+    /// True on a mobile connection or an iPhone’s hotspot.
     private static func usesMobileData() async -> Bool {
         let monitor = NWPathMonitor()
         for await path in monitor {
@@ -112,25 +119,22 @@ final class Player {
         return false
     }
 
-    /// Ask again when a connection that was free becomes a mobile one.
+    /// Ask once if the connection is, or becomes, a mobile one the user hasn’t agreed to.
     private func watchNetwork(_ link: StreamLink) {
         network?.cancel()
         network = Task {
-            var wasMobile: Bool?
             let monitor = NWPathMonitor()
-            for await path in monitor where path.status == .satisfied {
-                if wasMobile == false, path.isExpensive, question == nil,
-                   state == .playing || state == .connecting {
-                    question = Question(link: link, isFromOutside: false, usesMobileData: true, isWatching: true)
-                }
-                wasMobile = path.isExpensive
+            for await path in monitor where path.status == .satisfied && path.isExpensive {
+                guard !agreedToMobile, question == nil, state == .playing || state == .connecting else { continue }
+                agreedToMobile = true
+                question = Question(link: link, isFromOutside: false, usesMobileData: true, isWatching: true)
             }
         }
     }
 
     func retry() {
         guard let link else { return }
-        start(link)
+        start(link, agreedToMobile: agreedToMobile)
     }
 
     func stop() {
@@ -170,6 +174,7 @@ final class Player {
     }
 
     private func fail(_ message: String) {
+        if question?.isWatching == true { (question, agreedToMobile) = (nil, false) } // it went unanswered
         watch?.cancel()
         av.replaceCurrentItem(with: nil)
         state = .failed(message)
