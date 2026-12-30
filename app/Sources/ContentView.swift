@@ -90,6 +90,7 @@ struct ContentView: View {
             Text(message)
         } actions: {
             Button("Try Again") { player.retry() }.buttonStyle(.borderedProminent)
+            ShareLink("Share Details", item: player.details(message))
         }
     }
 }

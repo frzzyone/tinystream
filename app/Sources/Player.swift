@@ -19,11 +19,18 @@ final class Player {
         var title: String { name ?? "Stream \(link.hash.prefix(8))" }
     }
 
+    /// A saved entry, or nil where it is damaged, so the others survive.
+    private struct Saved: Decodable {
+        let recent: Recent?
+        init(from decoder: Decoder) { recent = try? Recent(from: decoder) }
+    }
+
     /// A stream waiting for the user’s yes.
     struct Question {
         let link: StreamLink
         let isFromOutside: Bool
         let usesMobileData: Bool
+        var isWatching = false // already playing: asks whether to go on
     }
 
     private(set) var state = State.idle
@@ -39,6 +46,7 @@ final class Player {
 
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var watch: Task<Void, Never>?
+    @ObservationIgnored private var network: Task<Void, Never>?
     @ObservationIgnored private var paused = 0 // seconds
     @ObservationIgnored private var stalled = 0
     @ObservationIgnored private var played = 0
@@ -46,7 +54,8 @@ final class Player {
 
     init() {
         let saved = UserDefaults.standard.data(forKey: "recents")
-        recents = saved.flatMap { try? JSONDecoder().decode([Recent].self, from: $0) } ?? []
+        let entries = saved.flatMap { try? JSONDecoder().decode([Saved].self, from: $0) } ?? []
+        recents = entries.compactMap(\.recent)
         // The stream lives at a loopback address that an AirPlay receiver can’t fetch.
         av.allowsExternalPlayback = false
         av.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
@@ -58,6 +67,19 @@ final class Player {
     var title: String { link.map(name(of:)) ?? "Tinystream" }
 
     func name(of link: StreamLink) -> String { (recents.first { $0.link == link } ?? Recent(link: link)).title }
+
+    /// What to send when reporting a problem. It never names the stream.
+    func details(_ message: String) -> String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let engine = status.map { "Engine: \($0.phase), \($0.peers) viewers" } ?? "Engine: no active stream"
+        return [
+            "Tinystream \(version) build \(build)",
+            "System: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "Problem: \(message)",
+            engine,
+        ].joined(separator: "\n")
+    }
 
     // MARK: Playback
 
@@ -78,6 +100,7 @@ final class Player {
         reconnects = 0
         remember(link)
         connect(link)
+        watchNetwork(link)
     }
 
     /// True on a mobile connection or a phone’s hotspot.
@@ -89,6 +112,22 @@ final class Player {
         return false
     }
 
+    /// Ask again when a connection that was free becomes a mobile one.
+    private func watchNetwork(_ link: StreamLink) {
+        network?.cancel()
+        network = Task {
+            var wasMobile: Bool?
+            let monitor = NWPathMonitor()
+            for await path in monitor where path.status == .satisfied {
+                if wasMobile == false, path.isExpensive, question == nil,
+                   state == .playing || state == .connecting {
+                    question = Question(link: link, isFromOutside: false, usesMobileData: true, isWatching: true)
+                }
+                wasMobile = path.isExpensive
+            }
+        }
+    }
+
     func retry() {
         guard let link else { return }
         start(link)
@@ -97,6 +136,7 @@ final class Player {
     func stop() {
         work?.cancel()
         watch?.cancel()
+        network?.cancel()
         av.replaceCurrentItem(with: nil)
         if let link { Task { await Engine.shared.close(link) } }
         (link, status, state, isSilent, isInterlaced) = (nil, nil, .idle, false, false)

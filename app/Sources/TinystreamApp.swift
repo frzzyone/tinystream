@@ -19,10 +19,16 @@ struct TinystreamApp: App {
                 if let link = StreamLink(url.absoluteString) { player.play(link, isFromOutside: true) }
             }
             // Any web page can open a link, and playing one shows our IP address to strangers.
-            .alert("Play This Stream?", isPresented: .init(get: { player.question != nil }, set: { if !$0 { player.question = nil } }),
+            .alert(player.question?.isWatching == true ? "Keep Watching?" : "Play This Stream?",
+                   isPresented: .init(get: { player.question != nil }, set: { if !$0 { player.question = nil } }),
                    presenting: player.question) { question in
-                Button("Play") { player.start(question.link) }.keyboardShortcut(.defaultAction)
-                Button("Cancel", role: .cancel) {}
+                if question.isWatching {
+                    Button("Keep Watching") {}.keyboardShortcut(.defaultAction)
+                    Button("Stop", role: .cancel) { player.stop() }
+                } else {
+                    Button("Play") { player.start(question.link) }.keyboardShortcut(.defaultAction)
+                    Button("Cancel", role: .cancel) {}
+                }
             } message: { question in
                 Text(message(for: question))
             }
