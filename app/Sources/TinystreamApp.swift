@@ -3,7 +3,6 @@ import SwiftUI
 @main
 struct TinystreamApp: App {
     @State private var player = Player()
-    @State private var opened: StreamLink?
 
     var body: some Scene {
         #if os(macOS)
@@ -17,16 +16,27 @@ struct TinystreamApp: App {
     private var content: some View {
         ContentView(player: player)
             .onOpenURL { url in
-                if let link = StreamLink(url.absoluteString) { opened = link }
+                if let link = StreamLink(url.absoluteString) { player.play(link, isFromOutside: true) }
             }
             // Any web page can open a link, and playing one shows our IP address to strangers.
-            .alert("Play This Stream?", isPresented: .init(get: { opened != nil }, set: { if !$0 { opened = nil } }),
-                   presenting: opened) { link in
-                Button("Play") { player.play(link) }.keyboardShortcut(.defaultAction)
+            .alert("Play This Stream?", isPresented: .init(get: { player.question != nil }, set: { if !$0 { player.question = nil } }),
+                   presenting: player.question) { question in
+                Button("Play") { player.start(question.link) }.keyboardShortcut(.defaultAction)
                 Button("Cancel", role: .cancel) {}
-            } message: { link in
-                Text("\(player.name(of: link))\n\nOnly play links you trust. Other viewers can see your IP address.")
+            } message: { question in
+                Text(message(for: question))
             }
             .task { try? await Engine.shared.ensureRunning() }
+    }
+
+    private func message(for question: Player.Question) -> String {
+        var paragraphs = [player.name(of: question.link)]
+        if question.isFromOutside {
+            paragraphs.append("Only play links you trust. Other viewers can see your IP address.")
+        }
+        if question.usesMobileData {
+            paragraphs.append("You’re on mobile data. Live video can use several gigabytes an hour.")
+        }
+        return paragraphs.joined(separator: "\n\n")
     }
 }

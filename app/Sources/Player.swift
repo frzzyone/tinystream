@@ -1,4 +1,5 @@
 import AVFoundation
+import Network
 import Observation
 
 /// Opens one stream at a time and keeps the list of recent ones.
@@ -18,6 +19,13 @@ final class Player {
         var title: String { name ?? "Stream \(link.hash.prefix(8))" }
     }
 
+    /// A stream waiting for the user’s yes.
+    struct Question {
+        let link: StreamLink
+        let isFromOutside: Bool
+        let usesMobileData: Bool
+    }
+
     private(set) var state = State.idle
     private(set) var link: StreamLink?
     private(set) var isSilent = false
@@ -26,6 +34,7 @@ final class Player {
     private(set) var recents: [Recent] {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(recents), forKey: "recents") }
     }
+    var question: Question?
     let av = AVPlayer()
 
     @ObservationIgnored private var work: Task<Void, Never>?
@@ -52,16 +61,37 @@ final class Player {
 
     // MARK: Playback
 
-    func play(_ link: StreamLink) {
+    /// Play a stream, asking first if the link came from outside the app or would use mobile data.
+    func play(_ link: StreamLink, isFromOutside: Bool = false) {
+        Task {
+            let usesMobileData = await Self.usesMobileData()
+            if isFromOutside || usesMobileData {
+                question = Question(link: link, isFromOutside: isFromOutside, usesMobileData: usesMobileData)
+            } else {
+                start(link)
+            }
+        }
+    }
+
+    func start(_ link: StreamLink) {
         if let old = self.link, old != link { stop() }
         reconnects = 0
         remember(link)
         connect(link)
     }
 
+    /// True on a mobile connection or a phone’s hotspot.
+    private static func usesMobileData() async -> Bool {
+        let monitor = NWPathMonitor()
+        for await path in monitor {
+            return path.isExpensive
+        }
+        return false
+    }
+
     func retry() {
         guard let link else { return }
-        play(link)
+        start(link)
     }
 
     func stop() {

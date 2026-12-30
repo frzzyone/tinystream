@@ -39,7 +39,8 @@ yourself, as described below.
 - Encrypted streams don't play.
 - Ordinary torrents don't play: a magnet link has to point to an Ace Stream broadcast.
 - No AirPlay. Picture in picture works, but without deinterlacing.
-- Live video uses a lot of data, and the app doesn't warn you on a mobile connection.
+- Live video uses a lot of data. The app asks before it plays over mobile data, but not if you switch to
+  mobile data while watching.
 
 ## Build it
 
