@@ -5,6 +5,10 @@
 #   TEAM_ID=… API_KEY=<AuthKey_….p8> API_KEY_ID=… API_ISSUER=… scripts/release.sh
 set -eu
 : $TEAM_ID $API_KEY $API_KEY_ID $API_ISSUER
+# On a locked Mac xcodebuild can't read Xcode's Apple login, and drops the account from Xcode.
+if ioreg -n Root -d1 | grep -q '"CGSSessionScreenIsLocked"=Yes'; then echo "Unlock the Mac first" >&2; exit 1; fi
+defaults read com.apple.dt.Xcode DVTDeveloperAccountManagerAppleIDLists 2>/dev/null | grep -q identifier ||
+    { echo "Sign in to Xcode first (Settings > Accounts)" >&2; exit 1; }
 root=${0:A:h:h} work=${0:A:h:h}/build/release.noindex
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 rm -rf $work && mkdir -p $work
