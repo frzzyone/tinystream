@@ -29,6 +29,19 @@ struct StreamLink: Codable, Hashable, Identifiable {
         }
     }
 
+    /// Saved data can be damaged, and `hash` relies on the exact form.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let text = try container.decode(String.self, forKey: .id)
+        guard text.wholeMatch(of: /(?:cid|ih):[0-9a-f]{40}/) != nil else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .id,
+                in: container,
+                debugDescription: "Not a stream link")
+        }
+        id = text
+    }
+
     var hash: String { String(id.split(separator: ":")[1]) }
 
     /// The shareable form.
