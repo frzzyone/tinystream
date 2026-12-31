@@ -25,3 +25,6 @@ xcrun stapler staple $app
 spctl -a -vv $app
 ditto -c -k --keepParent $app $work/Tinystream.zip
 shasum -a 256 $work/Tinystream.zip
+# To publish it, then have Homebrew pick it up at once (its own timed run does so within about half a day):
+#   gh release create v<version> build/release.noindex/Tinystream.zip -R frzzyone/tinystream --title "Tinystream <version>" --notes "…"
+#   gh workflow run update-casks.yml -R frzzyone/homebrew-tap
